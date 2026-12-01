@@ -10,10 +10,16 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
+    private lateinit var health: HealthBridge
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -24,6 +30,9 @@ class MainActivity : Activity() {
         webView.settings.javaScriptEnabled = true
         webView.settings.domStorageEnabled = true
         webView.webViewClient = WebViewClient()
+        // A página só carrega o index.html local, então a ponte não fica exposta a sites externos.
+        health = HealthBridge(this, webView, scope)
+        webView.addJavascriptInterface(health, "Health")
         webView.webChromeClient = object : WebChromeClient() {
             // Abre o seletor de arquivos do Android para <input type="file">.
             // GPX e TCX não têm tipo MIME padronizado, então aceita qualquer arquivo
@@ -60,6 +69,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == HealthBridge.REQ_HEALTH) {
+            health.onPermissionResult(resultCode, data)
+            return
+        }
         if (requestCode != REQ_FILE) {
             super.onActivityResult(requestCode, resultCode, data)
             return
@@ -78,6 +91,17 @@ class MainActivity : Activity() {
             data.data?.let { uris.add(it) }
         }
         cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // avisa a página para buscar corridas novas sempre que o app volta para a frente
+        if (::webView.isInitialized) webView.evaluateJavascript("window.hcAuto && window.hcAuto()", null)
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

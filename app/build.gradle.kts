@@ -20,8 +20,8 @@ android {
         applicationId = "com.leonardo.meiamaratona"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
     }
 
     buildTypes {
@@ -41,4 +41,10 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+dependencies {
+    // 1.1.0-alpha08 é a última versão que compila com compileSdk 34 e Kotlin 1.9
+    implementation("androidx.health.connect:connect-client:1.1.0-alpha08")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 }

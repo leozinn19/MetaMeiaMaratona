@@ -197,6 +197,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
       <label for="race">Data da prova</label>
       <input type="date" id="race">
       <button class="btn" id="goNow">Ir para esta semana</button>
+      <button class="btn" id="hcBtn" hidden>Conectar ao Health Connect</button>
       <button class="btn" id="impMany">Importar GPX ou TCX</button>
       <input type="file" id="impManyFile" accept=".gpx,.tcx,application/gpx+xml,application/xml,text/xml" multiple hidden>
     </div>
@@ -632,7 +633,7 @@ function openDetail(it){
   if (a.hr) body.appendChild(kmBarChart({
     title: "Frequência por km", vals: imp.kmHr, ref: a.hr.ref, refName: "média", flags: a.hr.flags,
     invert: false, minPad: 5, fmt: v => String(Math.round(v)), unit: "bpm",
-    tag: imp.hrPeak && imp.hrPeak.bpm >= imp.hr + 10 ? "pico de " + imp.hrPeak.bpm + " no km " + fmtKm(imp.hrPeak.km) : ""
+    tag: imp.hrPeak && imp.hrPeak.bpm >= imp.hr + 10 ? "pico de " + imp.hrPeak.bpm + (imp.hrPeak.km != null ? " no km " + fmtKm(imp.hrPeak.km) : " aos " + imp.hrPeak.min + " min") : ""
   }));
   if (a.cad) body.appendChild(kmBarChart({
     title: "Passos por min, por km", vals: imp.kmCad, ref: a.cad.ref, refName: "média", flags: a.cad.flags,
@@ -1122,8 +1123,11 @@ function applyImport(a, name){
   const day = new Date(a.start.getFullYear(), a.start.getMonth(), a.start.getDate());
   const iso = toISO(day), label = fmtDate(day) + ", " + fmtKm(a.km) + " km";
   const items = allItems();
-  /* mesma corrida de novo (por exemplo GPX e depois TCX): atualiza com os dados do arquivo novo */
-  const prev = items.find(it => it.imp && it.imp.start === a.imp.start);
+  /* mesma corrida de novo (início com até 2 min de diferença): atualiza com os dados novos.
+     Se já veio do Health Connect e chega de novo pelo Health Connect, ignora */
+  const t0 = Date.parse(a.imp.start);
+  const prev = items.find(it => it.imp && Math.abs(Date.parse(it.imp.start) - t0) < 120000);
+  if (prev && prev.imp.src === "hc" && a.imp.src === "hc") return { ok: false, skip: true, msg: label + ": já estava no app" };
   if (prev) {
     const merged = Object.assign({}, prev.imp, a.imp);
     if (prev.isPlan) state.edits[prev.key] = Object.assign({}, state.edits[prev.key], { km: a.km, time: fmtDur(a.moving), imp: merged });
@@ -1220,6 +1224,153 @@ f("dDelete").addEventListener("click", () => {
 });
 dlg.addEventListener("click", e => { if (e.target === dlg) closeEditor(); });
 
+/* ---------- Health Connect ---------- */
+/* window.Health só existe dentro do app Android. O cursor fica numa chave separada para não mexer em mm-sp-2027 */
+const HC_KEY = "mm-sp-2027-hc";
+let hcStatus = "", hcBusy = false, hcManual = false;
+function hcCursor(){ try { return JSON.parse(localStorage.getItem(HC_KEY) || "{}"); } catch(e){ return {}; } }
+function hcSetCursor(c){ try { localStorage.setItem(HC_KEY, JSON.stringify(c)); } catch(e){} }
+
+/* linha do tempo de distância: do trajeto GPS ou da velocidade, ajustada para a distância total */
+function hcTimeline(s, distM){
+  const tl = [];
+  if (s.route && s.route.length > 1) {
+    let d = 0;
+    tl.push({ t: s.route[0][0], d: 0 });
+    for (let i = 1; i < s.route.length; i++) {
+      d += haversine({ lat: s.route[i-1][1], lon: s.route[i-1][2] }, { lat: s.route[i][1], lon: s.route[i][2] });
+      tl.push({ t: s.route[i][0], d });
+    }
+  } else if (s.speed && s.speed.length > 1) {
+    let d = 0;
+    tl.push({ t: s.speed[0][0], d: 0 });
+    for (let i = 1; i < s.speed.length; i++) {
+      const dt = (s.speed[i][0] - s.speed[i-1][0])/1000;
+      if (dt > 0 && dt < 120) d += s.speed[i-1][1]*dt;
+      tl.push({ t: s.speed[i][0], d });
+    }
+  }
+  const total = tl.length ? tl[tl.length-1].d : 0;
+  if (!total) return null;
+  if (distM && Math.abs(distM/total - 1) < 0.25) tl.forEach(p => p.d *= distM/total);
+  return tl;
+}
+function distAt(tl, t){
+  if (t <= tl[0].t) return tl[0].d;
+  for (let i = 1; i < tl.length; i++) if (tl[i].t >= t) {
+    const a = tl[i-1], b = tl[i];
+    return b.t === a.t ? b.d : a.d + (b.d - a.d)*(t - a.t)/(b.t - a.t);
+  }
+  return tl[tl.length-1].d;
+}
+
+/* converte uma sessão do Health Connect no mesmo formato da importação de arquivo */
+function hcToActivity(s){
+  const tl = hcTimeline(s, s.distM);
+  const distM = s.distM || (tl ? tl[tl.length-1].d : 0);
+  if (!distM) return null;
+  const elapsed = (s.end - s.start)/1000;
+
+  /* tempo em movimento e parciais por km, contando só trechos acima de 0,5 m/s */
+  let moving = 0;
+  const splits = [];
+  if (tl) {
+    let last = 0;
+    for (let i = 1; i < tl.length; i++) {
+      const dd = tl[i].d - tl[i-1].d, dt = (tl[i].t - tl[i-1].t)/1000;
+      if (!(dt > 0) || dd/dt < 0.5) continue;
+      while (tl[i].d >= (splits.length + 1)*1000 && splits.length < 60) {
+        const at = moving + dt*Math.max(0, ((splits.length + 1)*1000 - tl[i-1].d)/dd);
+        splits.push(Math.round(at - last)); last = at;
+      }
+      moving += dt;
+    }
+  }
+  if (!moving) moving = elapsed;
+
+  const hrS = (s.hr || []).filter(p => p[1] > 0);
+  const imp = { src: "hc", start: new Date(s.start).toISOString(), elapsed: Math.round(elapsed), moving: Math.round(moving) };
+  const hr = s.hrAvg || avg(hrS.map(p => p[1]));
+  const hrMax = s.hrMax || hrS.reduce((m, p) => Math.max(m, p[1]), 0);
+  if (hr) imp.hr = Math.round(hr);
+  if (hrMax) imp.hrMax = Math.round(hrMax);
+  if (s.kcal) imp.kcal = Math.round(s.kcal);
+  if (s.steps) { imp.steps = Math.round(s.steps); imp.cad = Math.round(s.steps/(moving/60)); }
+  if (splits.length) imp.splits = splits;
+
+  /* FC por km e pico de 60 s */
+  if (hrS.length) {
+    if (tl) {
+      const buckets = [];
+      hrS.forEach(p => { const k = Math.floor(distAt(tl, p[0])/1000); (buckets[k] = buckets[k] || []).push(p[1]); });
+      const kh = Array.from(buckets, b => b && b.length ? Math.round(avg(b)) : 0);
+      if (kh.some(Boolean)) imp.kmHr = kh;
+    }
+    let peak = null, j = 0, sum = 0;
+    for (let i = 0; i < hrS.length; i++) {
+      sum += hrS[i][1];
+      while (hrS[i][0] - hrS[j][0] > 60000) { sum -= hrS[j][1]; j++; }
+      const n = i - j + 1;
+      if (n >= 5 && (!peak || sum/n > peak.bpm)) peak = { bpm: Math.round(sum/n), t: hrS[i][0] };
+    }
+    if (peak) imp.hrPeak = { bpm: peak.bpm, km: tl ? Math.round(distAt(tl, peak.t)/100)/10 : null, min: Math.round((peak.t - s.start)/60000) };
+  }
+  return { start: new Date(s.start), km: Math.round(distM/10)/100, moving: Math.round(moving), imp };
+}
+
+function hcButton(){
+  const b = f("hcBtn");
+  b.hidden = !window.Health || hcStatus === "indisponivel" || !hcStatus;
+  b.disabled = hcStatus === "atualizar";
+  b.textContent = hcStatus === "ok" ? "Buscar corridas do Health Connect" :
+                  hcStatus === "atualizar" ? "Atualize o Health Connect na Play Store" : "Conectar ao Health Connect";
+}
+function hcSync(manual){
+  if (!window.Health || hcBusy) return;
+  hcBusy = true; hcManual = !!manual;
+  /* busca desde a última corrida lida (com 1 dia de folga) ou desde 1 semana antes da semana 1 */
+  const cur = hcCursor();
+  const planStart = addDays(weekBounds(1).monday, -7).getTime();
+  const since = cur.last ? Math.min(cur.last - 86400000, Date.now()) : planStart;
+  f("sync").textContent = "Buscando corridas no Health Connect";
+  window.Health.sync(String(since));
+}
+window.hcAuto = () => { if (window.Health && !hcBusy) window.Health.status(); };
+window.hcResult = json => {
+  let r;
+  try { r = JSON.parse(json); } catch(e){ return; }
+  if (r.kind === "status") {
+    hcStatus = r.status; hcButton();
+    if (r.status === "ok") hcSync(!!r.afterRequest);
+    else if (r.afterRequest) alert("Sem permissão para ler as corridas. Toque de novo em Conectar e libere Exercício.");
+    return;
+  }
+  if (r.kind !== "sessions") return;
+  hcBusy = false;
+  if (r.error) {
+    f("sync").textContent = "Não consegui ler o Health Connect";
+    if (hcManual) alert("Não consegui ler o Health Connect: " + r.error);
+    return;
+  }
+  const msgs = [];
+  let changed = false, novas = 0, last = hcCursor().last || 0;
+  (r.sessions || []).sort((a, b) => a.start - b.start).forEach(s => {
+    last = Math.max(last, s.end);
+    const a = hcToActivity(s);
+    if (!a) return;
+    const res = applyImport(a);
+    if (res.ok) { changed = true; novas++; msgs.push(res.msg); }
+    else if (!res.skip) msgs.push(res.msg);
+  });
+  hcSetCursor({ last });
+  if (changed) save();
+  f("sync").textContent = novas ? "Health Connect: " + novas + (novas === 1 ? " corrida nova" : " corridas novas") : "Salvo neste celular";
+  if (hcManual) alert(novas ? msgs.join("\n") : "Nenhuma corrida nova no Health Connect.");
+};
+f("hcBtn").addEventListener("click", () => {
+  if (hcStatus === "ok") hcSync(true); else if (window.Health) window.Health.connect();
+});
+
 /* ---------- cópia de segurança ---------- */
 f("bkGen").addEventListener("click", () => { f("backupText").value = btoa(unescape(encodeURIComponent(JSON.stringify(state)))); });
 f("bkCopy").addEventListener("click", async () => {
@@ -1249,6 +1400,7 @@ f("race").addEventListener("change", e => { if (e.target.value) { state.race = e
 loadLocal();
 buildGuide();
 render();
+window.hcAuto();
 </script>
 </body>
 </html>
