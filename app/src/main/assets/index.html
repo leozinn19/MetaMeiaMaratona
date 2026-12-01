@@ -212,6 +212,13 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 
   <section class="panel" id="guia" hidden>
     <div class="guide" id="guideList"></div>
+    <div class="backup" id="remBox" hidden>
+      <h3>Lembretes</h3>
+      <p>Todo dia às 8h o app avisa se ficou algum treino do plano sem marcar nos últimos 3 dias. Funciona mesmo com o app fechado.</p>
+      <div class="btns">
+        <button class="btn" id="remBtn">Ativar lembretes</button>
+      </div>
+    </div>
     <div class="backup">
       <h3>Cópia de segurança</h3>
       <p>Se for trocar de celular ou reinstalar o app, copie o código abaixo e guarde. Depois é só colar e tocar em Restaurar.</p>
@@ -981,7 +988,29 @@ function render(){
 
   renderPrep();
   renderCharts(items);
+  pushPending(items);
 }
+
+/* ---------- lembretes ---------- */
+/* manda para o Android os treinos do plano ainda não feitos (sem opcionais e sem a prova) */
+function pendingList(items){
+  return items.filter(it => it.isPlan && !it.isRace && !isOptional(it) && !state.done[it.key])
+    .map(it => ({ d: toISO(it.date), t: it.text.replace(" (semana leve)", "") }));
+}
+function pushPending(items){
+  if (!window.Notify) return;
+  try { window.Notify.setPending(JSON.stringify(pendingList(items))); } catch(e){}
+}
+function remButton(on){
+  f("remBox").hidden = !window.Notify;
+  f("remBtn").textContent = on ? "Desativar lembretes" : "Ativar lembretes";
+  f("remBtn").classList.toggle("solid", !on);
+}
+window.notifyResult = json => {
+  let r; try { r = JSON.parse(json); } catch(e){ return; }
+  remButton(r.enabled);
+  if (r.denied) alert("Sem permissão para notificações. Libere nas configurações do Android, em Apps, Meia Maratona, Notificações.");
+};
 
 function itemRow(it, t){
   const done = !!state.done[it.key];
@@ -1401,6 +1430,10 @@ loadLocal();
 buildGuide();
 render();
 window.hcAuto();
+if (window.Notify) {
+  remButton(window.Notify.isEnabled());
+  f("remBtn").addEventListener("click", () => window.Notify.isEnabled() ? window.Notify.disable() : window.Notify.enable());
+}
 </script>
 </body>
 </html>

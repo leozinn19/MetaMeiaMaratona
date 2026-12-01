@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.ValueCallback
@@ -19,6 +20,7 @@ class MainActivity : Activity() {
 
     private lateinit var webView: WebView
     private lateinit var health: HealthBridge
+    private lateinit var notify: NotifyBridge
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
@@ -33,6 +35,10 @@ class MainActivity : Activity() {
         // A página só carrega o index.html local, então a ponte não fica exposta a sites externos.
         health = HealthBridge(this, webView, scope)
         webView.addJavascriptInterface(health, "Health")
+        notify = NotifyBridge(this, webView)
+        webView.addJavascriptInterface(notify, "Notify")
+        // garante o alarme diário depois de atualizar o app
+        if (Reminders.isEnabled(this)) Reminders.schedule(this)
         webView.webChromeClient = object : WebChromeClient() {
             // Abre o seletor de arquivos do Android para <input type="file">.
             // GPX e TCX não têm tipo MIME padronizado, então aceita qualquer arquivo
@@ -91,6 +97,13 @@ class MainActivity : Activity() {
             data.data?.let { uris.add(it) }
         }
         cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == NotifyBridge.REQ_NOTIFY) {
+            notify.onPermissionResult(grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED)
+        }
     }
 
     override fun onResume() {
