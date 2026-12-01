@@ -100,6 +100,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .backup .btns{display:flex;gap:8px;flex-wrap:wrap}
 #detBody .date{font-size:13px;color:var(--muted);text-transform:capitalize}
 #detBody h3{margin:2px 0 12px}
+#detBody .detTag{margin:-6px 0 12px;display:inline-block}
 .tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
 .tile{border:1px solid var(--line);border-radius:10px;padding:8px 10px;min-width:0}
 .tile .tv{font-size:22px;font-weight:800;line-height:1.1}
@@ -388,11 +389,11 @@ function elevation(eles){
 function avg(list){ const v = list.filter(x => x != null && x > 0); return v.length ? v.reduce((s, x) => s + x, 0)/v.length : null; }
 
 /* lê o arquivo e devolve { start, km, moving, imp } */
-function parseActivity(text){
+function parseActivity(text, name){
   const doc = new DOMParser().parseFromString(text, "application/xml");
   if (doc.getElementsByTagName("parsererror").length) throw new Error("o arquivo não é um GPX ou TCX válido");
   const root = doc.documentElement.localName.toLowerCase();
-  let src, pts, distM = null, moving = null;
+  let src, pts, distM = null, moving = null, startHint = NaN, sport = "";
   const lapHr = { sum: 0, w: 0, max: 0 };
   let lapKcal = 0, lapSteps = 0, actKcal = null;
 
@@ -438,14 +439,26 @@ function parseActivity(text){
     }
     const act = xKids(doc, "Activity")[0];
     actKcal = act ? lv(act, "Calories") : null;
+    sport = act ? act.getAttribute("Sport") || "" : "";
+    /* horário de início quando não há pontos: Id da atividade ou início da primeira volta */
+    startHint = Date.parse(xText(doc, "Id") || (laps[0] && laps[0].getAttribute("StartTime")) || "");
     if (distM == null) { const ds = pts.map(p => p.d).filter(x => x != null); if (ds.length) distM = Math.max(...ds); }
   } else {
     throw new Error("formato não reconhecido. Use GPX ou TCX");
   }
 
   const timed = pts.filter(p => isFinite(p.t)).sort((a, b) => a.t - b.t);
-  if (timed.length < 2) throw new Error("o arquivo não tem horários dos pontos");
   const geo = timed.filter(p => p.lat != null && p.lon != null);
+  /* esteira: nome do arquivo (Mi Fitness usa "Esteira"), tipo de esporte, ou TCX sem nenhuma coordenada */
+  const treadmill = /esteira|treadmill/i.test(name || "") || /treadmill/i.test(sport) || (src === "tcx" && !geo.length);
+  if (timed.length < 2) {
+    if (!distM && !moving)
+      throw new Error("o arquivo veio vazio, sem distância nem tempo." + (treadmill ? " O Mi Fitness não exporta os dados de esteira. Ela entra pelo Health Connect ou digitando no treino" : ""));
+    /* data pelo nome do arquivo do Mi Fitness, por exemplo 20261130Esteira_01 */
+    const m = String(name || "").match(/(20\d\d)(\d\d)(\d\d)/);
+    if (!isFinite(startHint) && m) startHint = new Date(+m[1], +m[2]-1, +m[3], 12).getTime();
+    if (!isFinite(startHint)) throw new Error("o arquivo não tem a data da atividade");
+  }
 
   /* distância pelas coordenadas e tempo em movimento (acima de 0,5 m/s) */
   const seg = [];
@@ -458,7 +471,8 @@ function parseActivity(text){
     seg.push({ dd, dt: mv ? dt : 0, hr: geo[i].hr, cad: geo[i].cad });
   }
   if (distM == null) distM = gpsDist;
-  const elapsed = (timed[timed.length-1].t - timed[0].t)/1000;
+  const startMs = timed.length >= 2 ? timed[0].t : startHint;
+  const elapsed = timed.length >= 2 ? (timed[timed.length-1].t - timed[0].t)/1000 : (moving || 0);
   if (moving == null) moving = gpsMoving || elapsed;
   if (!distM) throw new Error("não encontrei a distância no arquivo");
 
@@ -499,7 +513,8 @@ function parseActivity(text){
   if (!cad && lapSteps && moving) cad = lapSteps/(moving/60);
   const kcal = actKcal || lapKcal;
 
-  const imp = { src, start: new Date(timed[0].t).toISOString(), elapsed: Math.round(elapsed), moving: Math.round(moving) };
+  const imp = { src, start: new Date(startMs).toISOString(), elapsed: Math.round(elapsed), moving: Math.round(moving) };
+  if (treadmill) imp.treadmill = true;
   if (ele.up || ele.down) { imp.up = ele.up; imp.down = ele.down; }
   if (hr) imp.hr = Math.round(hr);
   if (hrMax) imp.hrMax = Math.round(hrMax);
@@ -514,7 +529,7 @@ function parseActivity(text){
   const kc = perKm(kmCadL, cadMult);
   if (kc && kc.some(Boolean)) imp.kmCad = kc;
   if (hrPeak) imp.hrPeak = hrPeak;
-  return { start: new Date(timed[0].t), km: Math.round(distM/10)/100, moving: Math.round(moving), imp };
+  return { start: new Date(startMs), km: Math.round(distM/10)/100, moving: Math.round(moving), imp };
 }
 
 /* ---------- análise da corrida importada ---------- */
@@ -618,6 +633,7 @@ function openDetail(it){
   body.replaceChildren();
   body.appendChild(htmlEl("div", "date", fmtDate(it.date)));
   body.appendChild(htmlEl("h3", "", it.text.replace(" (semana leve)", "")));
+  if (imp.treadmill) body.appendChild(htmlEl("span", "tag detTag", "Esteira"));
 
   const km = kmOf(it), sec = parseTime(it.time) || imp.moving;
   const tiles = htmlEl("div", "tiles");
@@ -1025,6 +1041,7 @@ function itemRow(it, t){
   const dt = document.createElement("div"); dt.className = "date"; dt.textContent = fmtDate(it.date);
   if (it.changed) { const c = document.createElement("span"); c.className = "changed"; c.textContent = "alterado"; dt.appendChild(c); }
   if (!it.isPlan) { const c = document.createElement("span"); c.className = "changed"; c.textContent = "extra"; dt.appendChild(c); }
+  if (it.imp && it.imp.treadmill) { const c = document.createElement("span"); c.className = "changed"; c.textContent = "esteira"; dt.appendChild(c); }
   const wh = document.createElement("div"); wh.className = "what"; wh.textContent = it.text.replace(" (semana leve)","");
   body.append(dt, wh);
   if (it.km || it.time) {
@@ -1132,7 +1149,7 @@ f("fFile").addEventListener("change", async () => {
   const file = f("fFile").files[0];
   if (!file || !editing) return;
   try {
-    const a = parseActivity(await file.text());
+    const a = parseActivity(await file.text(), file.name);
     f("fKm").value = String(a.km).replace(".", ",");
     f("fTime").value = fmtDur(a.moving);
     f("fDate").value = toISO(a.start);
@@ -1184,7 +1201,7 @@ function applyImport(a, name){
   }
   let n = Date.now(), id = "x" + n;
   while (state.extras.some(x => x.id === id)) id = "x" + (++n);
-  state.extras.push({ id, w, text: "Corrida importada", date: iso, km: a.km, time, note: "", imp: a.imp });
+  state.extras.push({ id, w, text: a.imp.treadmill ? "Corrida na esteira" : "Corrida importada", date: iso, km: a.km, time, note: "", imp: a.imp });
   state.done[id] = true;
   return { ok: true, msg: label + ": adicionado como treino extra na semana " + w };
 }
@@ -1196,7 +1213,7 @@ f("impManyFile").addEventListener("change", async () => {
   let changed = false;
   for (const file of files) {
     try {
-      const r = applyImport(parseActivity(await file.text()), file.name);
+      const r = applyImport(parseActivity(await file.text(), file.name), file.name);
       msgs.push(r.msg); if (r.ok) changed = true;
     } catch(e){ msgs.push(file.name + ": " + e.message); }
   }
@@ -1319,6 +1336,7 @@ function hcToActivity(s){
 
   const hrS = (s.hr || []).filter(p => p[1] > 0);
   const imp = { src: "hc", start: new Date(s.start).toISOString(), elapsed: Math.round(elapsed), moving: Math.round(moving) };
+  if (s.treadmill) imp.treadmill = true;
   const hr = s.hrAvg || avg(hrS.map(p => p[1]));
   const hrMax = s.hrMax || hrS.reduce((m, p) => Math.max(m, p[1]), 0);
   if (hr) imp.hr = Math.round(hr);
