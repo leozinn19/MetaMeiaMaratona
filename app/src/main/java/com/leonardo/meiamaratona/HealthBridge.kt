@@ -128,6 +128,7 @@ class HealthBridge(
                 out.put("types", types).put("total", all.size).put("since", since.toEpochMilli())
                 try { out.put("missing", missingNames(c.permissionController.getGrantedPermissions())) } catch (e: Exception) { }
                 val sessions = all.filter {
+                    isStrength(it) ||
                     it.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_RUNNING ||
                     it.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL ||
                     Regex("corr|run|esteira|treadmill", RegexOption.IGNORE_CASE).containsMatchIn(it.title ?: "")
@@ -142,6 +143,13 @@ class HealthBridge(
         }
     }
 
+    /** Treino de força: musculação, força, calistenia ou título que diga isso. */
+    private fun isStrength(s: ExerciseSessionRecord): Boolean =
+        s.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING ||
+        s.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_WEIGHTLIFTING ||
+        s.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_CALISTHENICS ||
+        Regex("for[çc]a|fortalec|muscula|strength", RegexOption.IGNORE_CASE).containsMatchIn(s.title ?: "")
+
     private suspend fun sessionJson(c: HealthConnectClient, s: ExerciseSessionRecord): JSONObject {
         val range = TimeRangeFilter.between(s.startTime, s.endTime)
         val o = JSONObject()
@@ -151,6 +159,7 @@ class HealthBridge(
             .put("treadmill", s.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL)
             .put("title", s.title ?: "")
             .put("type", s.exerciseType)
+            .put("strength", isStrength(s))
             .put("origin", s.metadata.dataOrigin.packageName)
 
         // totais da sessão (o Health Connect já remove duplicados entre apps).
