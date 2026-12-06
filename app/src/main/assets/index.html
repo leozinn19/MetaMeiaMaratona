@@ -679,6 +679,8 @@ function openDetail(it){
     invert: false, minPad: 4, fmt: v => String(Math.round(v)), unit: "passos por min"
   }));
 
+  if (imp.dbg) body.appendChild(htmlEl("div", "date", "Tempo em movimento pelo Health Connect: " + imp.dbg));
+
   const act = htmlEl("div", "actions");
   const ed = htmlEl("button", "btn", "Editar"); ed.type = "button";
   ed.addEventListener("click", () => { closeDetail(); openEditor(it); });
@@ -1231,12 +1233,13 @@ function applyImport(a, name){
   const prev = items.find(it => it.imp && Math.abs(Date.parse(it.imp.start) - t0) < 120000);
   if (prev && prev.imp.src === a.imp.src && (a.imp.src === "hc" || a.imp.src === "strava")) {
     /* já estava no app: só mexe se o tempo em movimento mudou (pausas descontadas) */
-    if (Math.abs((prev.imp.moving || 0) - a.imp.moving) <= 5) return { ok: false, skip: true, msg: label + ": já estava no app" };
+    const same = Math.abs((prev.imp.moving || 0) - a.imp.moving) <= 5;
+    if (same && prev.imp.dbg === a.imp.dbg) return { ok: false, skip: true, msg: label + ": já estava no app" };
     const upd = { imp: Object.assign({}, prev.imp, a.imp) };
     if (!prev.time || parseTime(prev.time) === parseTime(fmtDur(prev.imp.moving))) upd.time = fmtDur(a.moving); /* tempo digitado à mão fica */
     if (prev.isPlan) state.edits[prev.key] = Object.assign({}, state.edits[prev.key], upd);
     else { const x = state.extras.find(x => x.id === prev.key); if (x) Object.assign(x, upd); }
-    return { ok: true, upd: true, msg: label + ": tempo corrigido para " + fmtDur(a.moving) };
+    return { ok: true, upd: true, msg: label + (same ? ": já estava no app" : ": tempo corrigido para " + fmtDur(a.moving)) };
   }
   if (prev) {
     const merged = Object.assign({}, prev.imp, a.imp);
@@ -1417,6 +1420,23 @@ function hcToActivity(s){
   if (s.pauseSec > 0 && ok(elapsed - s.pauseSec)) cands.push([elapsed - s.pauseSec, "pausas"]);
   if (ok(s.activeSec)) cands.push([s.activeSec, "trechos"]);
   if (ok(s.lapSec)) cands.push([s.lapSec, "voltas"]);
+  /* passos: soma só os registros curtos em que houve passos de verdade (parado não conta) */
+  const sr = (s.stepsRec || []).filter(r => r[1] > r[0] && r[1] - r[0] <= 600000);
+  if (sr.length >= 5 && sr.reduce((t, r) => t + r[1] - r[0], 0) >= elapsed*600) {
+    const mv = sr.filter(r => r[2]/((r[1] - r[0])/60000) >= 50).reduce((t, r) => t + Math.min(r[1], s.end) - Math.max(r[0], s.start), 0)/1000;
+    if (ok(mv)) cands.push([mv, "passos"]);
+  }
+  /* frequência cardíaca: o relógio mede sem parar durante o treino. Buraco grande nas medidas é pausa */
+  const ht = (s.hr || []).map(p => p[0]);
+  if (ht.length >= 30) {
+    const gaps = ht.slice(1).map((t, i) => t - ht[i]);
+    const med = gaps.slice().sort((x, y) => x - y)[Math.floor(gaps.length/2)];
+    const thr = Math.max(20000, med*5);
+    let pause = gaps.filter(g => g > thr).reduce((t, g) => t + g - med, 0);
+    if (ht[0] - s.start > thr) pause += ht[0] - s.start;
+    if (s.end - ht[ht.length-1] > thr) pause += s.end - ht[ht.length-1];
+    if (ok(elapsed - pause/1000)) cands.push([elapsed - pause/1000, "frequência cardíaca"]);
+  }
   cands.sort((x, y) => x[0] - y[0]);
   const timeSrc = cands.length ? cands[0][1] : "sem dados de pausa";
   if (cands.length && cands[0][1] !== "linha do tempo") { splits.length = 0; }
@@ -1450,8 +1470,11 @@ function hcToActivity(s){
     }
     if (peak) imp.hrPeak = { bpm: peak.bpm, km: tl ? Math.round(distAt(tl, peak.t)/100)/10 : null, min: Math.round((peak.t - s.start)/60000) };
   }
-  const diag = "tempo " + fmtDur(moving) + " de " + fmtDur(elapsed) + " (" + timeSrc + ". velocidade " + (s.speed || []).length + ", trajeto " + (s.route || []).length +
-    ", distância " + (s.distRec || []).length + ", passos " + (s.stepsRec || []).length + ", trechos " + (s.segN || 0) + ", voltas " + (s.lapN || 0) + ")";
+  /* o que o Health Connect entregou desta corrida, para dar para ver de onde saiu o tempo */
+  imp.dbg = timeSrc + ". velocidade " + (s.speed || []).length + ", trajeto " + (s.route || []).length +
+    ", distância " + (s.distRec || []).length + ", passos " + (s.stepsRec || []).length + ", frequência " + (s.hr || []).length +
+    ", trechos " + (s.segN || 0) + ", voltas " + (s.lapN || 0);
+  const diag = "tempo " + fmtDur(moving) + " de " + fmtDur(elapsed) + " (" + imp.dbg + ")";
   return { start: new Date(s.start), km: Math.round(distM/10)/100, moving: Math.round(moving), imp, diag };
 }
 
