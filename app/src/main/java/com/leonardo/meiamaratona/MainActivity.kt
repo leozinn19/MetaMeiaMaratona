@@ -34,6 +34,7 @@ class MainActivity : Activity() {
         webView.webViewClient = WebViewClient()
         // A página só carrega o index.html local, então a ponte não fica exposta a sites externos.
         health = HealthBridge(this, webView, scope)
+        webView.addJavascriptInterface(Store(this), "Store")
         webView.addJavascriptInterface(health, "Health")
         notify = NotifyBridge(this, webView)
         webView.addJavascriptInterface(notify, "Notify")

@@ -99,7 +99,10 @@ object Reminders {
             NotificationChannel(CHANNEL, "Treinos atrasados", NotificationManager.IMPORTANCE_DEFAULT)
         )
         val open = PendingIntent.getActivity(
-            ctx, 0, Intent(ctx, MainActivity::class.java),
+            ctx, 0,
+            // reabre o app que já está aberto em vez de criar uma segunda cópia
+            Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val title = if (late.size == 1) "Treino atrasado" else "${late.size} treinos atrasados"

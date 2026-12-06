@@ -676,24 +676,58 @@ function closeDetail(){ if (typeof det.close === "function") det.close(); else d
 det.addEventListener("click", e => { if (e.target === det) closeDetail(); });
 
 /* ---------- armazenamento ---------- */
-function loadLocal(){
+function parseState(v){
   try {
-    const v = localStorage.getItem(LS_KEY);
-    if (v) {
-      const p = JSON.parse(v);
-      if (p && typeof p === "object") state = {
-        race: p.race || DEFAULT_RACE, done: p.done || {}, edits: p.edits || {}, extras: Array.isArray(p.extras) ? p.extras : [], updatedAt: p.updatedAt || 0
-      };
-    }
-  } catch(e){}
+    const p = v ? JSON.parse(v) : null;
+    if (!p || typeof p !== "object") return null;
+    return { race: p.race || DEFAULT_RACE, done: p.done || {}, edits: p.edits || {}, extras: Array.isArray(p.extras) ? p.extras : [], updatedAt: p.updatedAt || 0 };
+  } catch(e){ return null; }
 }
-function save(){
-  state.updatedAt = Date.now();
+/* lê o localStorage e a cópia do Android (window.Store) e fica com a mais nova */
+function newestStored(){
+  let ls = null, nat = null;
+  try { ls = parseState(localStorage.getItem(LS_KEY)); } catch(e){}
+  try { if (window.Store) nat = parseState(window.Store.load()); } catch(e){}
+  if (ls && nat) return nat.updatedAt > ls.updatedAt ? nat : ls;
+  return ls || nat;
+}
+function loadLocal(){
+  const s = newestStored();
+  if (s) state = s;
+  /* se a cópia do Android era a mais nova, devolve ela para o localStorage */
+  try { if (s && JSON.stringify(s) !== localStorage.getItem(LS_KEY)) localStorage.setItem(LS_KEY, JSON.stringify(s)); } catch(e){}
+}
+/* ao voltar para o app, pega dados mais novos gravados em outro momento, sem apagar nada */
+function reloadIfNewer(){
+  const s = newestStored();
+  if (s && s.updatedAt > state.updatedAt) { state = s; render(); }
+}
+function save(replace){
+  /* nunca grava por cima de dados mais novos que esta tela não conhece */
+  const stored = newestStored();
+  if (!replace && stored && stored.updatedAt > state.updatedAt) mergeInto(stored);
+  state.updatedAt = Math.max(Date.now(), (stored ? stored.updatedAt : 0) + 1);
   let ok = true;
-  try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch(e){ ok = false; }
+  const json = JSON.stringify(state);
+  try { localStorage.setItem(LS_KEY, json); } catch(e){ ok = false; }
+  try { if (window.Store) { window.Store.save(json); ok = true; } } catch(e){}
   document.getElementById("sync").textContent = ok ? "Salvo neste celular" : "Não consegui salvar. Gere uma cópia de segurança.";
   render();
 }
+/* junta o que está gravado (mais novo) com a mudança feita nesta tela.
+   Treinos marcados e editados nos dois lados são mantidos, e a mudança desta tela vale por cima */
+function mergeInto(stored){
+  const mine = state;
+  state = {
+    race: mine.race,
+    done: Object.assign({}, stored.done, mine.done),
+    edits: Object.assign({}, stored.edits, mine.edits),
+    extras: stored.extras.filter(x => !mine.extras.some(y => y.id === x.id)).concat(mine.extras),
+    updatedAt: stored.updatedAt
+  };
+}
+window.addEventListener("storage", e => { if (e.key === LS_KEY) reloadIfNewer(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) reloadIfNewer(); });
 
 /* ---------- itens ---------- */
 function planKey(i){ return "t" + PLAN[i].w + "-" + PLAN[i].o; }
@@ -1382,7 +1416,7 @@ function hcSync(manual){
   f("sync").textContent = "Buscando corridas no Health Connect";
   window.Health.sync(String(since));
 }
-window.hcAuto = () => { if (window.Health && !hcBusy) window.Health.status(); };
+window.hcAuto = () => { reloadIfNewer(); if (window.Health && !hcBusy) window.Health.status(); };
 window.hcResult = json => {
   let r;
   try { r = JSON.parse(json); } catch(e){ return; }
@@ -1431,8 +1465,8 @@ f("bkLoad").addEventListener("click", () => {
     const p = JSON.parse(decodeURIComponent(escape(atob(f("backupText").value.trim()))));
     if (!p || typeof p !== "object" || !p.done) throw new Error();
     if (!confirm("Substituir tudo que está no app por esta cópia?")) return;
-    state = { race: p.race || DEFAULT_RACE, done: p.done || {}, edits: p.edits || {}, extras: Array.isArray(p.extras) ? p.extras : [], updatedAt: 0 };
-    save(); alert("Cópia restaurada.");
+    state = { race: p.race || DEFAULT_RACE, done: p.done || {}, edits: p.edits || {}, extras: Array.isArray(p.extras) ? p.extras : [], updatedAt: Date.now() }; /* restaurar substitui tudo */
+    save(true); alert("Cópia restaurada.");
   } catch(e){ alert("Código inválido. Confira se copiou ele inteiro."); }
 });
 
