@@ -649,6 +649,7 @@ function openDetail(it){
   body.appendChild(htmlEl("div", "date", fmtDate(it.date)));
   body.appendChild(htmlEl("h3", "", it.text.replace(" (semana leve)", "")));
   if (imp.treadmill) body.appendChild(htmlEl("span", "tag detTag", "Esteira"));
+  if (it.isPlan && it.text !== it.recText) body.appendChild(htmlEl("div", "date", "No plano: " + it.recText.replace(" (semana leve)", "")));
 
   const km = kmOf(it), sec = parseTime(it.time) || imp.moving;
   const tiles = htmlEl("div", "tiles");
@@ -746,6 +747,11 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) relo
 
 /* ---------- itens ---------- */
 function planKey(i){ return "t" + PLAN[i].w + "-" + PLAN[i].o; }
+/* treino importado mostra o que foi feito de verdade, não o texto do plano */
+function impTitle(imp, km){
+  if (imp.strength) return "Treino de força";
+  return (imp.treadmill ? "Corrida na esteira" : "Corrida") + (km ? " de " + fmtKm(km) + " km" : "");
+}
 function allItems(){
   const race = parseDate(state.race);
   const list = PLAN.map((p,i) => {
@@ -754,7 +760,7 @@ function allItems(){
     return {
       key: k, w: p.w, f: p.f, isPlan: true, isRace: p.o === 0,
       recText: p.t, recDate,
-      text: e.text || p.t, date: e.date ? parseDate(e.date) : recDate,
+      text: e.text || (e.imp && p.o !== 0 ? impTitle(e.imp, e.km) : p.t), date: e.date ? parseDate(e.date) : recDate,
       km: e.km || null, time: e.time || "", note: e.note || "", imp: e.imp || null,
       changed: !!(e.text || e.date)
     };
@@ -1223,7 +1229,15 @@ function applyImport(a, name){
      Se já veio do Health Connect e chega de novo pelo Health Connect, ignora */
   const t0 = Date.parse(a.imp.start);
   const prev = items.find(it => it.imp && Math.abs(Date.parse(it.imp.start) - t0) < 120000);
-  if (prev && prev.imp.src === a.imp.src && (a.imp.src === "hc" || a.imp.src === "strava")) return { ok: false, skip: true, msg: label + ": já estava no app" };
+  if (prev && prev.imp.src === a.imp.src && (a.imp.src === "hc" || a.imp.src === "strava")) {
+    /* já estava no app: só mexe se o tempo em movimento mudou (pausas descontadas) */
+    if (Math.abs((prev.imp.moving || 0) - a.imp.moving) <= 5) return { ok: false, skip: true, msg: label + ": já estava no app" };
+    const upd = { imp: Object.assign({}, prev.imp, a.imp) };
+    if (!prev.time || parseTime(prev.time) === parseTime(fmtDur(prev.imp.moving))) upd.time = fmtDur(a.moving); /* tempo digitado à mão fica */
+    if (prev.isPlan) state.edits[prev.key] = Object.assign({}, state.edits[prev.key], upd);
+    else { const x = state.extras.find(x => x.id === prev.key); if (x) Object.assign(x, upd); }
+    return { ok: true, upd: true, msg: label + ": tempo corrigido para " + fmtDur(a.moving) };
+  }
   if (prev) {
     const merged = Object.assign({}, prev.imp, a.imp);
     const upd = str ? { time: fmtDur(a.moving), imp: merged } : { km: a.km, time: fmtDur(a.moving), imp: merged };
@@ -1252,7 +1266,7 @@ function applyImport(a, name){
   }
   let n = Date.now(), id = "x" + n;
   while (state.extras.some(x => x.id === id)) id = "x" + (++n);
-  state.extras.push({ id, w, text: str ? "Fortalecimento" : a.imp.treadmill ? "Corrida na esteira" : "Corrida importada", date: iso, km: str ? null : a.km, time, note: "", imp: a.imp });
+  state.extras.push({ id, w, text: str ? "Fortalecimento" : impTitle(a.imp, a.km), date: iso, km: str ? null : a.km, time, note: "", imp: a.imp });
   state.done[id] = true;
   return { ok: true, msg: label + ": adicionado como treino extra na semana " + w };
 }
@@ -1353,7 +1367,7 @@ function hcTimeline(s, distM){
     /* sem trajeto e sem velocidade: usa os registros de distância ou de passos, que têm horário */
     tl.length = 0;
     let rec = (s.distRec || []).filter(r => r[2] > 0 && r[1] > r[0]);
-    if (rec.length < 3) { rec = (s.stepsRec || []).filter(r => r[2] > 0 && r[1] > r[0]); scaleAny = true; }
+    if (rec.length < 3) { rec = (s.stepsRec || []).filter(r => r[1] > r[0] && r[2]/((r[1] - r[0])/60000) >= 100); scaleAny = true; }
     if (rec.length >= 3) {
       let d = 0;
       rec.forEach(r => { if (!tl.length || r[0] > tl[tl.length-1].t) tl.push({ t: r[0], d }); d += r[2]; tl.push({ t: r[1], d }); });
@@ -1396,7 +1410,17 @@ function hcToActivity(s){
       moving += dt;
     }
   }
-  if (!moving) moving = elapsed;
+  /* outras fontes de pausa: trechos e voltas gravados na sessão. Vale a que descontar mais */
+  const cands = [];
+  const ok = v => v > elapsed*0.3 && v < elapsed - 5;
+  if (ok(moving)) cands.push([moving, "linha do tempo"]);
+  if (s.pauseSec > 0 && ok(elapsed - s.pauseSec)) cands.push([elapsed - s.pauseSec, "pausas"]);
+  if (ok(s.activeSec)) cands.push([s.activeSec, "trechos"]);
+  if (ok(s.lapSec)) cands.push([s.lapSec, "voltas"]);
+  cands.sort((x, y) => x[0] - y[0]);
+  const timeSrc = cands.length ? cands[0][1] : "sem dados de pausa";
+  if (cands.length && cands[0][1] !== "linha do tempo") { splits.length = 0; }
+  moving = cands.length ? cands[0][0] : elapsed;
 
   const hrS = (s.hr || []).filter(p => p[1] > 0);
   const imp = { src: "hc", start: new Date(s.start).toISOString(), elapsed: Math.round(elapsed), moving: Math.round(moving) };
@@ -1426,7 +1450,9 @@ function hcToActivity(s){
     }
     if (peak) imp.hrPeak = { bpm: peak.bpm, km: tl ? Math.round(distAt(tl, peak.t)/100)/10 : null, min: Math.round((peak.t - s.start)/60000) };
   }
-  return { start: new Date(s.start), km: Math.round(distM/10)/100, moving: Math.round(moving), imp };
+  const diag = "tempo " + fmtDur(moving) + " de " + fmtDur(elapsed) + " (" + timeSrc + ". velocidade " + (s.speed || []).length + ", trajeto " + (s.route || []).length +
+    ", distância " + (s.distRec || []).length + ", passos " + (s.stepsRec || []).length + ", trechos " + (s.segN || 0) + ", voltas " + (s.lapN || 0) + ")";
+  return { start: new Date(s.start), km: Math.round(distM/10)/100, moving: Math.round(moving), imp, diag };
 }
 
 /* treino de força do Health Connect: só duração, frequência e calorias */
@@ -1434,13 +1460,14 @@ function hcStrength(s){
   const elapsed = Math.round((s.end - s.start)/1000);
   if (!(elapsed >= 60)) return null;
   const hrS = (s.hr || []).filter(p => p[1] > 0);
-  const imp = { src: "hc", start: new Date(s.start).toISOString(), elapsed, moving: elapsed, strength: true };
+  const moving = s.pauseSec > 0 && s.pauseSec < elapsed*0.7 ? elapsed - s.pauseSec : elapsed;
+  const imp = { src: "hc", start: new Date(s.start).toISOString(), elapsed, moving, strength: true };
   const hr = s.hrAvg || avg(hrS.map(p => p[1]));
   const hrMax = s.hrMax || hrS.reduce((m, p) => Math.max(m, p[1]), 0);
   if (hr) imp.hr = Math.round(hr);
   if (hrMax) imp.hrMax = Math.round(hrMax);
   if (s.kcal) imp.kcal = Math.round(s.kcal);
-  return { start: new Date(s.start), km: 0, moving: elapsed, imp };
+  return { start: new Date(s.start), km: 0, moving, imp };
 }
 
 function hcButton(){
@@ -1485,8 +1512,8 @@ window.hcResult = json => {
     if (!a) { msgs.push(fmtDate(new Date(s.start)) + (s.strength ? ": treino de força curto demais" : ": corrida sem distância no Health Connect") + (s.aggError ? " (" + s.aggError.slice(0, 120) + ")" : "")); return; }
     last = Math.max(last, s.end); /* corrida sem distância não avança o cursor: tenta de novo depois */
     const res = applyImport(a);
-    if (res.ok) { changed = true; novas++; msgs.push(res.msg); }
-    else msgs.push(res.msg);
+    if (res.ok) { changed = true; if (!res.upd) novas++; }
+    msgs.push(res.msg + (a.diag ? "\n   " + a.diag : ""));
   });
   if (last) hcSetCursor({ last });
   if (changed) save();

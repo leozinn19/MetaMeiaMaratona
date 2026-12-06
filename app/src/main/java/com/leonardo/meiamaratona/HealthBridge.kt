@@ -11,6 +11,7 @@ import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
 import androidx.health.connect.client.records.DistanceRecord
 import androidx.health.connect.client.records.ExerciseRouteResult
+import androidx.health.connect.client.records.ExerciseSegment
 import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.records.Record
@@ -24,6 +25,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Duration
 import java.time.Instant
 import kotlin.reflect.KClass
 
@@ -190,6 +192,20 @@ class HealthBridge(
                 .forEach { sp.put(JSONArray().put(it.time.toEpochMilli()).put(it.speed.inMetersPerSecond)) }
             o.put("speed", sp)
         } catch (e: Exception) { o.put("speedError", e.message ?: "") }
+
+        // trechos e voltas gravados na sessão: mostram quanto tempo foi pausa
+        try {
+            var pause = 0L
+            var active = 0L
+            for (g in s.segments) {
+                val d = Duration.between(g.startTime, g.endTime).seconds
+                if (g.segmentType == ExerciseSegment.EXERCISE_SEGMENT_TYPE_PAUSE || g.segmentType == ExerciseSegment.EXERCISE_SEGMENT_TYPE_REST) pause += d else active += d
+            }
+            var lapSec = 0L
+            for (l in s.laps) lapSec += Duration.between(l.startTime, l.endTime).seconds
+            o.put("segN", s.segments.size).put("pauseSec", pause).put("activeSec", active)
+            o.put("lapN", s.laps.size).put("lapSec", lapSec)
+        } catch (e: Exception) { o.put("segError", e.message ?: "") }
 
         // registros de distância e de passos com horário: servem para descontar as pausas
         try {
