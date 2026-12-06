@@ -74,12 +74,18 @@ object Reminders {
         Build.VERSION.SDK_INT < 33 ||
             ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    /** Lista os treinos atrasados (data entre hoje-3 e ontem) e mostra a notificação. */
-    fun check(ctx: Context) {
-        if (!isEnabled(ctx) || !canNotify(ctx)) return
+    /**
+     * Aviso diário. Com a chave do treinador, ele escreve o recado (atrasado ou em dia).
+     * Sem a chave, ou se a internet falhar, vale o aviso simples de treino atrasado.
+     * Faz chamada de rede: rode fora da thread principal. Devolve um texto para o teste manual.
+     */
+    fun check(ctx: Context, force: Boolean = false): String {
+        if (!force && !isEnabled(ctx)) return ""
+        if (!canNotify(ctx)) return "Sem permissão para notificações. Ative os lembretes primeiro"
         val today = LocalDate.now()
         val fmt = DateTimeFormatter.ofPattern("EEE dd/MM", Locale("pt", "BR"))
         val late = mutableListOf<String>()
+        val todo = mutableListOf<String>()
         try {
             val arr = JSONArray(prefs(ctx).getString("pending", "[]"))
             for (i in 0 until arr.length()) {
@@ -87,12 +93,29 @@ object Reminders {
                 val d = LocalDate.parse(o.getString("d"))
                 if (d.isBefore(today) && !d.isBefore(today.minusDays(LATE_DAYS))) {
                     late.add(o.getString("t") + ", " + d.format(fmt).replace(".", ""))
-                }
+                } else if (d == today) todo.add(o.getString("t"))
             }
         } catch (e: Exception) {
-            return
+            return "Não consegui ler os treinos"
         }
-        if (late.isEmpty()) return
+
+        var coachText: String? = null
+        var coachError = ""
+        if (Coach.hasKey(ctx)) {
+            val prompt = "Hoje é " + today.format(DateTimeFormatter.ofPattern("EEEE, dd/MM/yyyy", Locale("pt", "BR"))) + ".\n" +
+                "Treinos do plano atrasados, sem marcar nos últimos 3 dias: " + (if (late.isEmpty()) "nenhum" else late.joinToString("; ")) + ".\n" +
+                "Treino do plano para hoje ainda não feito: " + (if (todo.isEmpty()) "nenhum" else todo.joinToString("; ")) + ".\n" +
+                Coach.daily(ctx) + "\n\n" +
+                "Escreva o recado de hoje para o atleta em no máximo 45 palavras. Se tem treino atrasado, dê a bronca. " +
+                "Se está em dia, reconheça. Diga o que ele tem que fazer hoje."
+            try {
+                // o alarme com o app fechado tem poucos segundos para responder
+                coachText = Coach.ask(ctx, prompt, if (force) 30000 else 8000)
+            } catch (e: Exception) { coachError = e.message ?: "erro" }
+        }
+        if (coachText == null && late.isEmpty()) {
+            return if (coachError.isNotEmpty()) "O treinador falhou: $coachError" else if (Coach.hasKey(ctx)) "" else "Nenhum treino atrasado. Sem a chave do treinador não há recado diário"
+        }
 
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
@@ -105,18 +128,23 @@ object Reminders {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val title = if (late.size == 1) "Treino atrasado" else "${late.size} treinos atrasados"
-        val style = Notification.InboxStyle()
-        late.forEach { style.addLine(it) }
-        val n = Notification.Builder(ctx, CHANNEL)
+        val b = Notification.Builder(ctx, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_popup_reminder)
-            .setContentTitle(title)
-            .setContentText(if (late.size == 1) late[0] else late.joinToString(" e "))
-            .setStyle(style)
             .setContentIntent(open)
             .setAutoCancel(true)
-            .build()
-        nm.notify(1, n)
+        if (coachText != null) {
+            b.setContentTitle(if (late.isEmpty()) "Recado do treinador" else if (late.size == 1) "Treino atrasado" else "${late.size} treinos atrasados")
+                .setContentText(coachText)
+                .setStyle(Notification.BigTextStyle().bigText(coachText))
+        } else {
+            val style = Notification.InboxStyle()
+            late.forEach { style.addLine(it) }
+            b.setContentTitle(if (late.size == 1) "Treino atrasado" else "${late.size} treinos atrasados")
+                .setContentText(if (late.size == 1) late[0] else late.joinToString(" e "))
+                .setStyle(style)
+        }
+        nm.notify(1, b.build())
+        return if (coachText != null) "ok" else if (coachError.isNotEmpty()) "O treinador falhou: $coachError. Mostrei o aviso simples" else "ok"
     }
 }
 
@@ -126,7 +154,14 @@ class ReminderReceiver : BroadcastReceiver() {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED ->
                 if (Reminders.isEnabled(ctx)) Reminders.schedule(ctx)
-            Reminders.ACTION_CHECK -> Reminders.check(ctx)
+            Reminders.ACTION_CHECK -> {
+                // o recado do treinador vem pela internet: roda fora da thread principal
+                val pending = goAsync()
+                val app = ctx.applicationContext
+                Thread {
+                    try { Reminders.check(app) } catch (e: Exception) { } finally { pending.finish() }
+                }.start()
+            }
         }
     }
 }

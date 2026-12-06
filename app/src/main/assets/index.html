@@ -63,6 +63,8 @@ input[type=date],input[type=text],input[type=password],input[type=number],textar
 .item .date{font-size:13px;color:var(--muted);text-transform:capitalize}
 .item .what{font-size:16px}
 .item .result{font-size:14px;color:var(--done);font-weight:600;margin-top:2px}
+.coach{margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--accentSoft);font-size:14px;line-height:1.45;white-space:pre-wrap}
+.coach b{display:block;font-size:12px;margin-bottom:4px}
 .item .note{font-size:13px;color:var(--muted);margin-top:2px;white-space:pre-wrap}
 .item .changed{font-size:12px;color:var(--accent);font-weight:600;margin-left:6px}
 .item .edit{flex:none;font-size:13px;color:var(--accent);font-weight:600;align-self:center}
@@ -228,9 +230,22 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
         <button class="btn danger" id="stvOff" hidden>Desconectar</button>
       </div>
     </div>
+    <div class="backup" id="coachBox" hidden>
+      <h3>Treinador</h3>
+      <p id="coachStatus">Um treinador arrogante e boca suja avalia cada treino olhando o seu histórico e manda o recado do dia.</p>
+      <div id="coachSetup">
+        <p>1. Entre em aistudio.google.com/apikey com a sua conta Google e toque em Criar chave de API. É de graça e não pede cartão.<br>2. Copie a chave e cole no campo abaixo.<br>Os dados dos seus treinos são enviados ao Google para gerar as respostas.</p>
+        <div class="field"><label for="coachKeyIn">Chave de API do Google</label><input type="password" id="coachKeyIn" autocomplete="off"></div>
+      </div>
+      <div class="btns">
+        <button class="btn solid" id="coachSaveBtn">Ativar treinador</button>
+        <button class="btn" id="coachTest" hidden>Testar recado diário</button>
+        <button class="btn danger" id="coachOff" hidden>Desligar</button>
+      </div>
+    </div>
     <div class="backup" id="remBox" hidden>
       <h3>Lembretes</h3>
-      <p>Todo dia às 8h o app avisa se ficou algum treino do plano sem marcar nos últimos 3 dias. Funciona mesmo com o app fechado.</p>
+      <p>Todo dia às 8h o app avisa se ficou algum treino do plano sem marcar nos últimos 3 dias. Funciona mesmo com o app fechado. Com o treinador ativo, o recado das 8h é escrito por ele todo dia, com ou sem treino atrasado.</p>
       <div class="btns">
         <button class="btn" id="remBtn">Ativar lembretes</button>
       </div>
@@ -643,7 +658,8 @@ function statTile(label, value, flag){
 
 const det = document.getElementById("det");
 function openDetail(it){
-  const imp = it.imp, a = analyze(imp, /conversa|leve/i.test(baseText(it)));
+  const imp = it.imp || {}, a = analyze(imp, /conversa|leve/i.test(baseText(it)));
+  detKey = it.key;
   const body = document.getElementById("detBody");
   body.replaceChildren();
   body.appendChild(htmlEl("div", "date", fmtDate(it.date)));
@@ -653,8 +669,8 @@ function openDetail(it){
 
   const km = kmOf(it), sec = parseTime(it.time) || imp.moving;
   const tiles = htmlEl("div", "tiles");
-  if (!imp.strength) tiles.appendChild(statTile("km", fmtKm(km)));
-  tiles.appendChild(statTile("tempo", fmtDur(sec)));
+  if (km && !imp.strength) tiles.appendChild(statTile("km", fmtKm(km)));
+  if (sec) tiles.appendChild(statTile("tempo", fmtDur(sec)));
   if (km && sec) tiles.appendChild(statTile("por km", fmtDur(sec/km)));
   if (imp.hr) tiles.appendChild(statTile("FC média", String(imp.hr), a.hrHigh ? "alta para treino leve" : ""));
   if (imp.hrMax && imp.hrMax !== imp.hr) tiles.appendChild(statTile("FC máxima", String(imp.hrMax)));
@@ -679,6 +695,14 @@ function openDetail(it){
     invert: false, minPad: 4, fmt: v => String(Math.round(v)), unit: "passos por min"
   }));
 
+  /* review do treinador */
+  const rv = coachReview(it);
+  if (rv || coachBusy === it.key) {
+    const c = htmlEl("div", "coach");
+    c.appendChild(htmlEl("b", "", "Treinador"));
+    c.appendChild(document.createTextNode(rv || "Analisando o treino"));
+    body.appendChild(c);
+  }
   if (imp.dbg) body.appendChild(htmlEl("div", "date", "Tempo em movimento pelo Health Connect: " + imp.dbg));
 
   const act = htmlEl("div", "actions");
@@ -686,6 +710,14 @@ function openDetail(it){
   ed.addEventListener("click", () => { closeDetail(); openEditor(it); });
   const cl = htmlEl("button", "btn solid", "Fechar"); cl.type = "button";
   cl.addEventListener("click", closeDetail);
+  if (coachOn && hasResult(it) && coachBusy !== it.key) {
+    const rb = htmlEl("button", "btn", rv ? "Outra review" : "Pedir review"); rb.type = "button";
+    rb.addEventListener("click", () => {
+      if (coachBusy) { alert("O treinador está analisando outro treino. Tente de novo em instantes."); return; }
+      if (coachAsk(it, allItems(), true)) openDetail(it);
+    });
+    act.append(rb);
+  }
   act.append(ed, cl);
   body.appendChild(act);
   if (typeof det.showModal === "function") det.showModal(); else det.setAttribute("open", "");
@@ -1062,6 +1094,8 @@ function render(){
   renderPrep();
   renderCharts(items);
   pushPending(items);
+  coachDaily(items);
+  coachAuto(items);
 }
 
 /* ---------- lembretes ---------- */
@@ -1099,6 +1133,8 @@ function itemRow(it, t){
   if (it.changed) { const c = document.createElement("span"); c.className = "changed"; c.textContent = "alterado"; dt.appendChild(c); }
   if (!it.isPlan) { const c = document.createElement("span"); c.className = "changed"; c.textContent = "extra"; dt.appendChild(c); }
   if (it.imp && it.imp.treadmill) { const c = document.createElement("span"); c.className = "changed"; c.textContent = "esteira"; dt.appendChild(c); }
+  const hasRv = !!coachReview(it);
+  if (hasRv) { const c = document.createElement("span"); c.className = "changed"; c.textContent = "review"; dt.appendChild(c); }
   const wh = document.createElement("div"); wh.className = "what"; wh.textContent = it.text.replace(" (semana leve)","");
   body.append(dt, wh);
   if (it.km || it.time) {
@@ -1112,10 +1148,10 @@ function itemRow(it, t){
   }
   if (it.note) { const n = document.createElement("div"); n.className = "note"; n.textContent = it.note; body.appendChild(n); }
   /* corrida importada abre os gráficos, o resto abre o editor */
-  const open = () => it.imp ? openDetail(it) : openEditor(it);
+  const open = () => (it.imp || hasRv) ? openDetail(it) : openEditor(it);
   body.addEventListener("click", open);
 
-  const ed = document.createElement("span"); ed.className = "edit"; ed.textContent = it.imp ? (it.imp.strength ? "Detalhes" : "Gráficos") : "Editar"; ed.setAttribute("aria-hidden","true");
+  const ed = document.createElement("span"); ed.className = "edit"; ed.textContent = it.imp ? (it.imp.strength ? "Detalhes" : "Gráficos") : hasRv ? "Review" : "Editar"; ed.setAttribute("aria-hidden","true");
   ed.addEventListener("click", open);
   row.append(cb, body, ed);
   return row;
@@ -1511,7 +1547,7 @@ function hcSync(manual){
   f("sync").textContent = "Buscando corridas no Health Connect";
   window.Health.sync(String(since));
 }
-window.hcAuto = () => { reloadIfNewer(); if (window.Health && !hcBusy) window.Health.status(); if (window.Strava) window.Strava.status(); };
+window.hcAuto = () => { reloadIfNewer(); if (window.Health && !hcBusy) window.Health.status(); if (window.Strava) window.Strava.status(); if (window.Coach) window.Coach.status(); };
 window.hcResult = json => {
   let r;
   try { r = JSON.parse(json); } catch(e){ return; }
@@ -1673,6 +1709,137 @@ f("stvSyncBtn").addEventListener("click", () => stvSync(true));
 f("stvBtn").addEventListener("click", () => stvSync(true));
 f("stvOff").addEventListener("click", () => { if (confirm("Desconectar do Strava? Os treinos já trazidos continuam no app.")) window.Strava.disconnect(); });
 stvRender();
+
+/* ---------- treinador ---------- */
+/* window.Coach só existe no app Android. As reviews ficam numa chave separada, sem mexer em mm-sp-2027 */
+const COACH_KEY = "mm-sp-2027-coach";
+const COACH_MAX = 10; /* reviews automáticas por abertura do app, para não estourar o limite gratuito */
+let coachOn = false, coachBusy = "", coachSigs = {}, coachCount = 0, coachPause = 0, coachManual = false, coachDailyLast = "", detKey = "";
+function coachData(){ try { const c = JSON.parse(localStorage.getItem(COACH_KEY) || "{}"); c.r = c.r || {}; return c; } catch(e){ return { r: {} }; } }
+function coachStore(c){ try { localStorage.setItem(COACH_KEY, JSON.stringify(c)); } catch(e){} }
+/* a review vale enquanto o treino não mudar */
+function coachSig(it){ return [toISO(it.date), it.km || 0, it.time || "", it.imp ? it.imp.start : ""].join("|"); }
+function coachReview(it){ const r = coachData().r[it.key]; return r && r.s === coachSig(it) ? r.t : ""; }
+function hasResult(it){ return !!state.done[it.key] && !!(it.km || parseTime(it.time) || it.imp); }
+
+/* uma linha com tudo o que se sabe de um treino */
+function coachLine(it, full){
+  const p = [toISO(it.date), "semana " + it.w, it.isPlan ? "plano: " + it.recText : "treino extra: " + it.text];
+  const m = it.imp || {}, sec = parseTime(it.time) || m.moving || 0;
+  if (m.strength) p.push("feito: treino de força");
+  else if (m.treadmill) p.push("feito na esteira");
+  if (it.km) p.push(fmtKm(it.km) + " km");
+  if (sec) p.push("tempo " + fmtDur(sec));
+  if (it.km && sec && isRunItem(it)) p.push("ritmo " + fmtDur(sec/it.km) + " por km");
+  if (m.hr) p.push("FC média " + m.hr);
+  if (m.hrMax) p.push("FC máxima " + m.hrMax);
+  if (m.cad) p.push(m.cad + " passos por min");
+  if (m.kcal) p.push(m.kcal + " kcal");
+  if (m.elapsed - m.moving > 60) p.push("parado " + fmtDur(m.elapsed - m.moving));
+  if (full && m.splits && m.splits.length) p.push("ritmo de cada km: " + m.splits.map(v => fmtDur(v)).join(" "));
+  if (full && m.kmHr && m.kmHr.length) p.push("FC de cada km: " + m.kmHr.join(" "));
+  if (it.note) p.push("anotação: " + it.note);
+  return p.join(", ");
+}
+function coachPrompt(it, items){
+  const t = today(), race = parseDate(state.race);
+  const done = items.filter(x => x.key !== it.key && hasResult(x) && x.date <= t).sort((a, b) => a.date - b.date).slice(-60);
+  const missed = items.filter(x => x.isPlan && !x.isRace && !isOptional(x) && !state.done[x.key] && x.date < t).slice(-15);
+  return [
+    "Hoje é " + toISO(t) + ". A prova é uma meia maratona em " + toISO(race) + ", faltam " + Math.round((race - t)/86400000) + " dias. O plano tem 20 semanas e a semana atual é a " + (weekOf(t) || (t < race ? 0 : 20)) + ".",
+    "",
+    "TREINO PARA AVALIAR:",
+    coachLine(it, true),
+    "",
+    "HISTÓRICO DOS OUTROS TREINOS FEITOS, do mais antigo ao mais novo:",
+    done.length ? done.map(x => coachLine(x, false)).join("\n") : "nenhum ainda",
+    "",
+    "TREINOS DO PLANO QUE ELE NÃO FEZ ATÉ HOJE:",
+    missed.length ? missed.map(x => toISO(x.date) + ", " + x.recText).join("\n") : "nenhum",
+    "",
+    "Faça a review do TREINO PARA AVALIAR em no máximo 90 palavras. Compare com os treinos parecidos do histórico (ritmo, frequência cardíaca, distância), diga se ele evoluiu ou piorou em relação a eles e se cumpriu o que o plano pedia. Termine com uma ordem para o próximo treino."
+  ].join("\n");
+}
+function coachAsk(it, items, manual){
+  if (!window.Coach || !coachOn || coachBusy) return false;
+  coachBusy = it.key; coachManual = !!manual; coachSigs[it.key] = coachSig(it);
+  window.Coach.review(it.key, coachPrompt(it, items));
+  return true;
+}
+/* pede sozinho a review dos treinos feitos que ainda não têm, do mais novo para o mais antigo */
+function coachAuto(items){
+  if (!window.Coach || !coachOn || coachBusy || coachCount >= COACH_MAX || Date.now() < coachPause) return;
+  const next = items.filter(it => hasResult(it) && !coachReview(it)).sort((a, b) => b.date - a.date)[0];
+  if (next && coachAsk(next, items, false)) coachCount++;
+}
+/* resumo para o recado diário, que o Android monta com o app fechado */
+function coachDaily(items){
+  if (!window.Coach) return;
+  const t = today(), w = weekOf(t);
+  const done = items.filter(x => hasResult(x) && x.date <= t).sort((a, b) => a.date - b.date).slice(-6);
+  const wk = items.filter(x => x.isPlan && x.w === w && !isOptional(x) && !x.isRace);
+  const text = [
+    "A prova é uma meia maratona em " + toISO(parseDate(state.race)) + ". Semana atual do plano: " + (w || "fora das 20 semanas") + ".",
+    w ? "Nesta semana ele fez " + wk.filter(x => state.done[x.key]).length + " de " + wk.length + " treinos do plano." : "",
+    "Últimos treinos feitos:",
+    done.length ? done.map(x => coachLine(x, false)).join("\n") : "nenhum"
+  ].join("\n");
+  if (text === coachDailyLast) return;
+  coachDailyLast = text;
+  try { window.Coach.setDaily(text); } catch(e){}
+}
+function coachRender(){
+  const on = !!window.Coach;
+  f("coachBox").hidden = !on;
+  if (!on) return;
+  f("coachSetup").hidden = coachOn;
+  f("coachSaveBtn").hidden = coachOn;
+  f("coachTest").hidden = !coachOn;
+  f("coachOff").hidden = !coachOn;
+  f("coachStatus").textContent = coachOn
+    ? "Treinador ativo. Cada treino feito ganha uma review e o recado das 8h é escrito por ele."
+    : "Um treinador arrogante e boca suja avalia cada treino olhando o seu histórico e manda o recado do dia.";
+}
+window.coachResult = json => {
+  let r;
+  try { r = JSON.parse(json); } catch(e){ return; }
+  if (r.kind === "status") {
+    coachOn = !!r.configured; coachRender();
+    f("coachSaveBtn").disabled = false;
+    if (r.error) alert("Não consegui ativar o treinador: " + r.error + ".");
+    if (r.justSet) alert("Treinador ativo. Ele vai avaliar seus treinos agora.");
+    if (coachOn) render();
+    return;
+  }
+  if (r.kind === "daily") {
+    f("coachTest").disabled = false;
+    if (r.msg && r.msg !== "ok") alert(r.msg + ".");
+    return;
+  }
+  if (r.kind !== "review") return;
+  const manual = coachManual;
+  coachBusy = ""; coachManual = false;
+  if (r.error) {
+    coachPause = Date.now() + 10*60000; /* erro: para de pedir sozinho por 10 minutos */
+    if (manual) alert("O treinador não respondeu: " + r.error + ".");
+  } else {
+    const c = coachData();
+    c.r[r.id] = { t: r.text, s: coachSigs[r.id] || "", at: Date.now() };
+    coachStore(c);
+  }
+  render(); /* mostra a marca na lista e pede a próxima */
+  if (detKey === r.id && det.open) { const it = allItems().find(x => x.key === r.id); if (it) openDetail(it); }
+};
+f("coachSaveBtn").addEventListener("click", () => {
+  const k = f("coachKeyIn").value.trim();
+  if (k.length < 20) { alert("Cole a chave de API do Google."); return; }
+  f("coachSaveBtn").disabled = true;
+  window.Coach.setKey(k);
+  f("coachKeyIn").value = "";
+});
+f("coachTest").addEventListener("click", () => { f("coachTest").disabled = true; window.Coach.testDaily(); });
+f("coachOff").addEventListener("click", () => { if (confirm("Desligar o treinador? As reviews já feitas continuam no app.")) window.Coach.clear(); });
+coachRender();
 
 /* ---------- cópia de segurança ---------- */
 f("bkGen").addEventListener("click", () => { f("backupText").value = btoa(unescape(encodeURIComponent(JSON.stringify(state)))); });

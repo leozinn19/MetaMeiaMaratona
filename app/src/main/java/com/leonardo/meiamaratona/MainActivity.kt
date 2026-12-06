@@ -41,6 +41,7 @@ class MainActivity : Activity() {
         webView.addJavascriptInterface(notify, "Notify")
         strava = StravaBridge(this, webView, scope)
         webView.addJavascriptInterface(strava, "Strava")
+        webView.addJavascriptInterface(CoachBridge(this, webView, scope), "Coach")
         // app aberto pelo retorno da autorização do Strava
         strava.handleRedirect(intent?.data)
         // garante o alarme diário depois de atualizar o app
