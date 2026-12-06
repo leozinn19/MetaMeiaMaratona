@@ -10,6 +10,9 @@
     <uses-permission android:name="android.permission.health.READ_ACTIVE_CALORIES_BURNED" />
     <uses-permission android:name="android.permission.health.READ_SPEED" />
 
+    <!-- Strava: buscar as corridas pela internet -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- Lembretes de treino atrasado -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -38,6 +41,13 @@
             <!-- Health Connect exige uma tela que explique o uso dos dados (Android 13 ou mais antigo) -->
             <intent-filter>
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+            </intent-filter>
+            <!-- retorno da autorização do Strava: meiamaratona://localhost/strava -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="meiamaratona" android:host="localhost" />
             </intent-filter>
         </activity>
 

@@ -21,6 +21,7 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var health: HealthBridge
     private lateinit var notify: NotifyBridge
+    private lateinit var strava: StravaBridge
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
@@ -38,6 +39,10 @@ class MainActivity : Activity() {
         webView.addJavascriptInterface(health, "Health")
         notify = NotifyBridge(this, webView)
         webView.addJavascriptInterface(notify, "Notify")
+        strava = StravaBridge(this, webView, scope)
+        webView.addJavascriptInterface(strava, "Strava")
+        // app aberto pelo retorno da autorização do Strava
+        strava.handleRedirect(intent?.data)
         // garante o alarme diário depois de atualizar o app
         if (Reminders.isEnabled(this)) Reminders.schedule(this)
         webView.webChromeClient = object : WebChromeClient() {
@@ -67,11 +72,17 @@ class MainActivity : Activity() {
         }
         setContentView(webView)
 
-        if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState)
-        } else {
+        // se não der para restaurar a página anterior, carrega de novo (os dados ficam no armazenamento)
+        if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
             webView.loadUrl("file:///android_asset/index.html")
         }
+    }
+
+    /** O app já aberto recebe o retorno da autorização do Strava (launchMode singleTask). */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        strava.handleRedirect(intent.data)
     }
 
     @Deprecated("Deprecated in Java")

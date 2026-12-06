@@ -44,7 +44,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px soli
 .panel[hidden]{display:none}
 .tools{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:16px}
 .tools label{font-size:14px;color:var(--muted)}
-input[type=date],input[type=text],input[type=number],textarea{font-size:16px;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);width:100%}
+input[type=date],input[type=text],input[type=password],input[type=number],textarea{font-size:16px;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);width:100%}
 .tools input[type=date]{width:auto}
 .btn{font:600 14px system-ui,sans-serif;padding:9px 12px;border-radius:8px;border:1px solid var(--accent);background:transparent;color:var(--accent)}
 .btn.solid{background:var(--accent);color:var(--onAccent)}
@@ -198,6 +198,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
       <label for="race">Data da prova</label>
       <input type="date" id="race">
       <button class="btn" id="goNow">Ir para esta semana</button>
+      <button class="btn" id="stvBtn" hidden>Buscar no Strava</button>
       <button class="btn" id="hcBtn" hidden>Conectar ao Health Connect</button>
       <button class="btn" id="impMany">Importar GPX ou TCX</button>
       <input type="file" id="impManyFile" accept=".gpx,.tcx,application/gpx+xml,application/xml,text/xml" multiple hidden>
@@ -213,6 +214,20 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 
   <section class="panel" id="guia" hidden>
     <div class="guide" id="guideList"></div>
+    <div class="backup" id="stvBox" hidden>
+      <h3>Strava</h3>
+      <p id="stvStatus">Puxa as corridas do Strava sozinho toda vez que o app abre.</p>
+      <div id="stvSetup">
+        <p>1. No computador, entre em strava.com/settings/api e crie um app. Em Website coloque http://localhost e em Domínio de retorno de autorização coloque localhost.<br>2. Copie o ID do cliente e o Segredo do cliente para os campos abaixo.<br>3. Toque em Conectar e autorize no Strava.</p>
+        <div class="field"><label for="stvId">ID do cliente (Client ID)</label><input type="text" id="stvId" inputmode="numeric" autocomplete="off"></div>
+        <div class="field"><label for="stvSecret">Segredo do cliente (Client Secret)</label><input type="password" id="stvSecret" autocomplete="off"></div>
+      </div>
+      <div class="btns">
+        <button class="btn solid" id="stvConnect">Conectar ao Strava</button>
+        <button class="btn" id="stvSyncBtn" hidden>Buscar corridas agora</button>
+        <button class="btn danger" id="stvOff" hidden>Desconectar</button>
+      </div>
+    </div>
     <div class="backup" id="remBox" hidden>
       <h3>Lembretes</h3>
       <p>Todo dia às 8h o app avisa se ficou algum treino do plano sem marcar nos últimos 3 dias. Funciona mesmo com o app fechado.</p>
@@ -1207,7 +1222,7 @@ function applyImport(a, name){
      Se já veio do Health Connect e chega de novo pelo Health Connect, ignora */
   const t0 = Date.parse(a.imp.start);
   const prev = items.find(it => it.imp && Math.abs(Date.parse(it.imp.start) - t0) < 120000);
-  if (prev && prev.imp.src === "hc" && a.imp.src === "hc") return { ok: false, skip: true, msg: label + ": já estava no app" };
+  if (prev && prev.imp.src === a.imp.src && (a.imp.src === "hc" || a.imp.src === "strava")) return { ok: false, skip: true, msg: label + ": já estava no app" };
   if (prev) {
     const merged = Object.assign({}, prev.imp, a.imp);
     if (prev.isPlan) state.edits[prev.key] = Object.assign({}, state.edits[prev.key], { km: a.km, time: fmtDur(a.moving), imp: merged });
@@ -1416,7 +1431,7 @@ function hcSync(manual){
   f("sync").textContent = "Buscando corridas no Health Connect";
   window.Health.sync(String(since));
 }
-window.hcAuto = () => { reloadIfNewer(); if (window.Health && !hcBusy) window.Health.status(); };
+window.hcAuto = () => { reloadIfNewer(); if (window.Health && !hcBusy) window.Health.status(); if (window.Strava) window.Strava.status(); };
 window.hcResult = json => {
   let r;
   try { r = JSON.parse(json); } catch(e){ return; }
@@ -1451,6 +1466,122 @@ window.hcResult = json => {
 f("hcBtn").addEventListener("click", () => {
   if (hcStatus === "ok") hcSync(true); else if (window.Health) window.Health.connect();
 });
+
+/* ---------- Strava ---------- */
+/* window.Strava só existe no app Android. O cursor fica numa chave separada, sem mexer em mm-sp-2027 */
+const STV_KEY = "mm-sp-2027-strava";
+let stv = { connected: false }, stvBusy = false, stvManual = false;
+function stvCursor(){ try { return JSON.parse(localStorage.getItem(STV_KEY) || "{}"); } catch(e){ return {}; } }
+function stvSetCursor(c){ try { localStorage.setItem(STV_KEY, JSON.stringify(c)); } catch(e){} }
+
+/* converte uma corrida do Strava no mesmo formato da importação de arquivo */
+function stravaToActivity(r){
+  if (!(r.distM > 0)) return null;
+  const moving = r.moving || r.elapsed || 0;
+  const imp = { src: "strava", start: new Date(r.start).toISOString(), elapsed: Math.round(r.elapsed || moving), moving: Math.round(moving) };
+  if (r.trainer) imp.treadmill = true;
+  if (r.hrAvg) imp.hr = Math.round(r.hrAvg);
+  if (r.hrMax) imp.hrMax = Math.round(r.hrMax);
+  if (r.cadAvg) imp.cad = Math.round(r.cadAvg < 120 ? r.cadAvg*2 : r.cadAvg); /* Strava guarda passos de uma perna */
+  if (r.kcal) imp.kcal = Math.round(r.kcal);
+  if (r.elev) { imp.up = Math.round(r.elev); imp.down = 0; }
+
+  /* parciais por km já calculadas pelo Strava (só km completos) */
+  const full = (r.splits || []).filter(s => s.distance >= 950);
+  if (full.length) {
+    imp.splits = full.map(s => Math.round(s.moving_time || s.elapsed_time));
+    const kh = full.map(s => s.average_heartrate ? Math.round(s.average_heartrate) : 0);
+    if (kh.some(Boolean)) imp.kmHr = kh;
+  }
+
+  /* séries: cadência por km e pico de FC em 60 s */
+  const st = r.streams || {}, tm = st.time || [], ds = st.distance || [];
+  if (st.cadence && ds.length === st.cadence.length) {
+    const b = [];
+    st.cadence.forEach((c, i) => { if (c > 0) { const k = Math.floor(ds[i]/1000); (b[k] = b[k] || []).push(c); } });
+    const mult = avg(st.cadence) < 120 ? 2 : 1;
+    const kc = Array.from(b, v => v && v.length ? Math.round(avg(v)*mult) : 0);
+    if (kc.some(Boolean)) imp.kmCad = kc;
+  }
+  if (st.heartrate && tm.length === st.heartrate.length) {
+    let peak = null, j = 0, sum = 0;
+    for (let i = 0; i < tm.length; i++) {
+      sum += st.heartrate[i];
+      while (tm[i] - tm[j] > 60) { sum -= st.heartrate[j]; j++; }
+      const n = i - j + 1;
+      if (n >= 5 && (!peak || sum/n > peak.bpm)) peak = { bpm: Math.round(sum/n), i };
+    }
+    if (peak) imp.hrPeak = { bpm: peak.bpm, km: ds.length ? Math.round(ds[peak.i]/100)/10 : null, min: Math.round(tm[peak.i]/60) };
+  }
+  return { start: new Date(r.start), km: Math.round(r.distM/10)/100, moving: Math.round(moving), imp };
+}
+
+function stvRender(){
+  const on = !!window.Strava;
+  f("stvBox").hidden = !on;
+  f("stvBtn").hidden = !on || !stv.connected;
+  if (!on) return;
+  f("stvSetup").hidden = !!stv.connected;
+  f("stvConnect").hidden = !!stv.connected;
+  f("stvSyncBtn").hidden = !stv.connected;
+  f("stvOff").hidden = !stv.connected;
+  f("stvStatus").textContent = stv.connected
+    ? "Conectado" + (stv.athlete ? " como " + stv.athlete : "") + ". As corridas do Strava entram sozinhas toda vez que o app abre."
+    : "Puxa as corridas do Strava sozinho toda vez que o app abre.";
+  if (stv.clientId && !f("stvId").value) f("stvId").value = stv.clientId;
+}
+function stvSync(manual){
+  if (!window.Strava || stvBusy || !stv.connected) return;
+  stvBusy = true; stvManual = !!manual;
+  /* desde a última corrida lida (com 1 dia de folga) ou desde 1 semana antes da semana 1 */
+  const cur = stvCursor();
+  const planStart = Math.floor(addDays(weekBounds(1).monday, -7).getTime()/1000);
+  const after = cur.last ? cur.last - 86400 : planStart;
+  f("sync").textContent = "Buscando corridas no Strava";
+  window.Strava.sync(String(after));
+}
+window.stravaResult = json => {
+  let r;
+  try { r = JSON.parse(json); } catch(e){ return; }
+  if (r.kind === "status") {
+    stv = r; stvRender();
+    if (r.error) alert(r.error + ".");
+    if (r.connected) stvSync(!!r.justConnected);
+    return;
+  }
+  if (r.kind !== "runs") return;
+  stvBusy = false;
+  if (r.error) {
+    f("sync").textContent = "Não consegui ler o Strava";
+    if (stvManual) alert("Não consegui ler o Strava: " + r.error + ".");
+    return;
+  }
+  const msgs = [];
+  let changed = false, novas = 0, last = stvCursor().last || 0;
+  (r.runs || []).sort((a, b) => a.start - b.start).forEach(run => {
+    last = Math.max(last, Math.floor(run.start/1000));
+    const a = stravaToActivity(run);
+    if (!a) return;
+    const res = applyImport(a);
+    if (res.ok) { changed = true; novas++; msgs.push(res.msg); }
+    else if (!res.skip) msgs.push(res.msg);
+  });
+  stvSetCursor({ last });
+  if (changed) save();
+  f("sync").textContent = novas ? "Strava: " + novas + (novas === 1 ? " corrida nova" : " corridas novas") : "Salvo neste celular";
+  if (stvManual) alert(msgs.length ? msgs.join("\n") : "Nenhuma corrida nova no Strava.");
+};
+f("stvConnect").addEventListener("click", () => {
+  const id = f("stvId").value.trim(), secret = f("stvSecret").value.trim();
+  if (!/^\d+$/.test(id)) { alert("Digite o ID do cliente do Strava, que é só número."); return; }
+  if (secret.length < 20) { alert("Digite o Segredo do cliente do Strava."); return; }
+  window.Strava.configure(id, secret);
+  f("stvSecret").value = "";
+});
+f("stvSyncBtn").addEventListener("click", () => stvSync(true));
+f("stvBtn").addEventListener("click", () => stvSync(true));
+f("stvOff").addEventListener("click", () => { if (confirm("Desconectar do Strava? Os treinos já trazidos continuam no app.")) window.Strava.disconnect(); });
+stvRender();
 
 /* ---------- cópia de segurança ---------- */
 f("bkGen").addEventListener("click", () => { f("backupText").value = btoa(unescape(encodeURIComponent(JSON.stringify(state)))); });
