@@ -6,6 +6,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
+import androidx.health.connect.client.aggregate.AggregateMetric
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
 import androidx.health.connect.client.records.DistanceRecord
@@ -60,18 +61,36 @@ class HealthBridge(
     @JavascriptInterface
     fun status() {
         scope.launch {
+            var missing = JSONArray()
             val st = when (HealthConnectClient.getSdkStatus(activity)) {
                 HealthConnectClient.SDK_AVAILABLE -> {
                     val granted = try {
                         HealthConnectClient.getOrCreate(activity).permissionController.getGrantedPermissions()
                     } catch (e: Exception) { emptySet() }
+                    missing = missingNames(granted)
                     if (granted.contains(HealthPermission.getReadPermission(ExerciseSessionRecord::class))) "ok" else "sem_permissao"
                 }
                 HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED -> "atualizar"
                 else -> "indisponivel"
             }
-            send(JSONObject().put("kind", "status").put("status", st))
+            send(JSONObject().put("kind", "status").put("status", st).put("missing", missing))
         }
+    }
+
+    /** Nomes (como aparecem na tela) das permissões de leitura que ainda não foram liberadas. */
+    private fun missingNames(granted: Set<String>): JSONArray {
+        val names = listOf(
+            ExerciseSessionRecord::class to "Exercício",
+            DistanceRecord::class to "Distância",
+            HeartRateRecord::class to "Frequência cardíaca",
+            StepsRecord::class to "Passos",
+            SpeedRecord::class to "Velocidade",
+            TotalCaloriesBurnedRecord::class to "Total de calorias queimadas",
+            ActiveCaloriesBurnedRecord::class to "Calorias ativas queimadas"
+        )
+        val arr = JSONArray()
+        for ((k, n) in names) if (!granted.contains(HealthPermission.getReadPermission(k))) arr.put(n)
+        return arr
     }
 
     /** Abre a tela do sistema para o usuário liberar a leitura. */
@@ -90,7 +109,7 @@ class HealthBridge(
     fun onPermissionResult(resultCode: Int, data: Intent?) {
         val granted = contract.parseResult(resultCode, data)
         val ok = granted.contains(HealthPermission.getReadPermission(ExerciseSessionRecord::class))
-        send(JSONObject().put("kind", "status").put("status", if (ok) "ok" else "sem_permissao").put("afterRequest", true))
+        send(JSONObject().put("kind", "status").put("status", if (ok) "ok" else "sem_permissao").put("afterRequest", true).put("missing", missingNames(granted)))
     }
 
     /** Lê as corridas a partir de sinceMs (texto com milissegundos) e devolve hcResult({kind:"sessions"}). */
@@ -102,11 +121,17 @@ class HealthBridge(
                 val c = client() ?: throw IllegalStateException("Health Connect indisponível")
                 val since = Instant.ofEpochMilli(sinceMs.toLongOrNull() ?: 0L)
                 val now = Instant.now()
-                val sessions = readAll(c, ExerciseSessionRecord::class, TimeRangeFilter.between(since, now))
-                    .filter {
-                        it.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_RUNNING ||
-                        it.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL
-                    }
+                val all = readAll(c, ExerciseSessionRecord::class, TimeRangeFilter.between(since, now))
+                // diagnóstico: tudo o que o Health Connect tem de exercício no período, por tipo
+                val types = JSONObject()
+                all.groupingBy { it.exerciseType }.eachCount().forEach { (t, n) -> types.put(t.toString(), n) }
+                out.put("types", types).put("total", all.size).put("since", since.toEpochMilli())
+                try { out.put("missing", missingNames(c.permissionController.getGrantedPermissions())) } catch (e: Exception) { }
+                val sessions = all.filter {
+                    it.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_RUNNING ||
+                    it.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL ||
+                    Regex("corr|run|esteira|treadmill", RegexOption.IGNORE_CASE).containsMatchIn(it.title ?: "")
+                }
                 val arr = JSONArray()
                 for (s in sessions) arr.put(sessionJson(c, s))
                 out.put("sessions", arr)
@@ -125,26 +150,19 @@ class HealthBridge(
             .put("end", s.endTime.toEpochMilli())
             .put("treadmill", s.exerciseType == ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL)
             .put("title", s.title ?: "")
+            .put("type", s.exerciseType)
+            .put("origin", s.metadata.dataOrigin.packageName)
 
-        // totais da sessão (o Health Connect já remove duplicados entre apps)
-        try {
-            val agg = c.aggregate(
-                AggregateRequest(
-                    setOf(
-                        DistanceRecord.DISTANCE_TOTAL, StepsRecord.COUNT_TOTAL,
-                        TotalCaloriesBurnedRecord.ENERGY_TOTAL, ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL,
-                        HeartRateRecord.BPM_AVG, HeartRateRecord.BPM_MAX
-                    ),
-                    range
-                )
-            )
-            agg.get(DistanceRecord.DISTANCE_TOTAL)?.let { o.put("distM", it.inMeters) }
-            agg.get(StepsRecord.COUNT_TOTAL)?.let { o.put("steps", it) }
-            (agg.get(TotalCaloriesBurnedRecord.ENERGY_TOTAL) ?: agg.get(ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL))
-                ?.let { o.put("kcal", it.inKilocalories) }
-            agg.get(HeartRateRecord.BPM_AVG)?.let { o.put("hrAvg", it) }
-            agg.get(HeartRateRecord.BPM_MAX)?.let { o.put("hrMax", it) }
-        } catch (e: Exception) { o.put("aggError", e.message ?: "") }
+        // totais da sessão (o Health Connect já remove duplicados entre apps).
+        // Um pedido por dado: se faltar a permissão de um, os outros continuam vindo.
+        val errs = StringBuilder()
+        agg1(c, DistanceRecord.DISTANCE_TOTAL, range, errs)?.let { if (it.inMeters > 0) o.put("distM", it.inMeters) }
+        agg1(c, StepsRecord.COUNT_TOTAL, range, errs)?.let { o.put("steps", it) }
+        (agg1(c, TotalCaloriesBurnedRecord.ENERGY_TOTAL, range, errs) ?: agg1(c, ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL, range, errs))
+            ?.let { o.put("kcal", it.inKilocalories) }
+        agg1(c, HeartRateRecord.BPM_AVG, range, errs)?.let { o.put("hrAvg", it) }
+        agg1(c, HeartRateRecord.BPM_MAX, range, errs)?.let { o.put("hrMax", it) }
+        if (errs.isNotEmpty()) o.put("aggError", errs.toString())
 
         // frequência e velocidade ao longo da corrida
         try {
@@ -164,6 +182,20 @@ class HealthBridge(
             o.put("speed", sp)
         } catch (e: Exception) { o.put("speedError", e.message ?: "") }
 
+        // registros de distância e de passos com horário: servem para descontar as pausas
+        try {
+            val d = JSONArray()
+            readAll(c, DistanceRecord::class, range).sortedBy { it.startTime }
+                .forEach { d.put(JSONArray().put(it.startTime.toEpochMilli()).put(it.endTime.toEpochMilli()).put(it.distance.inMeters)) }
+            o.put("distRec", d)
+        } catch (e: Exception) { o.put("distError", e.message ?: "") }
+        try {
+            val st = JSONArray()
+            readAll(c, StepsRecord::class, range).sortedBy { it.startTime }
+                .forEach { st.put(JSONArray().put(it.startTime.toEpochMilli()).put(it.endTime.toEpochMilli()).put(it.count)) }
+            o.put("stepsRec", st)
+        } catch (e: Exception) { o.put("stepsError", e.message ?: "") }
+
         // trajeto, quando o Health Connect já liberou para este app
         val rr = s.exerciseRouteResult
         if (rr is ExerciseRouteResult.Data) {
@@ -175,6 +207,14 @@ class HealthBridge(
         }
         return o
     }
+
+    private suspend fun <T : Any> agg1(c: HealthConnectClient, metric: AggregateMetric<T>, range: TimeRangeFilter, errs: StringBuilder): T? =
+        try {
+            c.aggregate(AggregateRequest(setOf(metric), range)).get(metric)
+        } catch (e: Exception) {
+            if (errs.length < 300) errs.append(e.message ?: e.javaClass.simpleName).append(" | ")
+            null
+        }
 
     private suspend fun <T : Record> readAll(c: HealthConnectClient, type: KClass<T>, range: TimeRangeFilter): List<T> {
         val all = mutableListOf<T>()

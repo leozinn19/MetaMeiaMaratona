@@ -1322,7 +1322,8 @@ dlg.addEventListener("click", e => { if (e.target === dlg) closeEditor(); });
 /* ---------- Health Connect ---------- */
 /* window.Health só existe dentro do app Android. O cursor fica numa chave separada para não mexer em mm-sp-2027 */
 const HC_KEY = "mm-sp-2027-hc";
-let hcStatus = "", hcBusy = false, hcManual = false;
+let hcStatus = "", hcBusy = false, hcManual = false, hcMissing = [];
+const HC_TYPES = { 56: "corrida", 57: "corrida na esteira", 79: "caminhada", 8: "bicicleta", 37: "trilha", 0: "outro" };
 function hcCursor(){ try { return JSON.parse(localStorage.getItem(HC_KEY) || "{}"); } catch(e){ return {}; } }
 function hcSetCursor(c){ try { localStorage.setItem(HC_KEY, JSON.stringify(c)); } catch(e){} }
 
@@ -1345,9 +1346,21 @@ function hcTimeline(s, distM){
       tl.push({ t: s.speed[i][0], d });
     }
   }
+  let scaleAny = false;
+  if (!(tl.length && tl[tl.length-1].d > 0)) {
+    /* sem trajeto e sem velocidade: usa os registros de distância ou de passos, que têm horário */
+    tl.length = 0;
+    let rec = (s.distRec || []).filter(r => r[2] > 0 && r[1] > r[0]);
+    if (rec.length < 3) { rec = (s.stepsRec || []).filter(r => r[2] > 0 && r[1] > r[0]); scaleAny = true; }
+    if (rec.length >= 3) {
+      let d = 0;
+      rec.forEach(r => { if (!tl.length || r[0] > tl[tl.length-1].t) tl.push({ t: r[0], d }); d += r[2]; tl.push({ t: r[1], d }); });
+    }
+  }
   const total = tl.length ? tl[tl.length-1].d : 0;
   if (!total) return null;
-  if (distM && Math.abs(distM/total - 1) < 0.25) tl.forEach(p => p.d *= distM/total);
+  if (scaleAny && !distM) return null;
+  if (distM && (scaleAny || Math.abs(distM/total - 1) < 0.25)) tl.forEach(p => p.d *= distM/total);
   return tl;
 }
 function distAt(tl, t){
@@ -1424,10 +1437,11 @@ function hcButton(){
 function hcSync(manual){
   if (!window.Health || hcBusy) return;
   hcBusy = true; hcManual = !!manual;
-  /* busca desde a última corrida lida (com 1 dia de folga) ou desde 1 semana antes da semana 1 */
+  /* busca desde 30 dias antes da última corrida lida ou desde 1 semana antes da semana 1 */
   const cur = hcCursor();
   const planStart = addDays(weekBounds(1).monday, -7).getTime();
-  const since = cur.last ? Math.min(cur.last - 86400000, Date.now()) : planStart;
+  /* sempre olha 30 dias para trás: o Mi Fitness às vezes grava a corrida dias depois. Repetidas são ignoradas */
+  const since = cur.last ? Math.max(planStart, Math.min(cur.last, Date.now()) - 30*86400000) : planStart;
   f("sync").textContent = "Buscando corridas no Health Connect";
   window.Health.sync(String(since));
 }
@@ -1436,7 +1450,7 @@ window.hcResult = json => {
   let r;
   try { r = JSON.parse(json); } catch(e){ return; }
   if (r.kind === "status") {
-    hcStatus = r.status; hcButton();
+    hcStatus = r.status; hcMissing = r.missing || []; hcButton();
     if (r.status === "ok") hcSync(!!r.afterRequest);
     else if (r.afterRequest) alert("Sem permissão para ler as corridas. Toque de novo em Conectar e libere Exercício.");
     return;
@@ -1451,17 +1465,28 @@ window.hcResult = json => {
   const msgs = [];
   let changed = false, novas = 0, last = hcCursor().last || 0;
   (r.sessions || []).sort((a, b) => a.start - b.start).forEach(s => {
-    last = Math.max(last, s.end);
     const a = hcToActivity(s);
-    if (!a) return;
+    if (!a) { msgs.push(fmtDate(new Date(s.start)) + ": corrida sem distância no Health Connect" + (s.aggError ? " (" + s.aggError.slice(0, 120) + ")" : "")); return; }
+    last = Math.max(last, s.end); /* corrida sem distância não avança o cursor: tenta de novo depois */
     const res = applyImport(a);
     if (res.ok) { changed = true; novas++; msgs.push(res.msg); }
-    else if (!res.skip) msgs.push(res.msg);
+    else msgs.push(res.msg);
   });
-  hcSetCursor({ last });
+  if (last) hcSetCursor({ last });
   if (changed) save();
   f("sync").textContent = novas ? "Health Connect: " + novas + (novas === 1 ? " corrida nova" : " corridas novas") : "Salvo neste celular";
-  if (hcManual) alert(novas ? msgs.join("\n") : "Nenhuma corrida nova no Health Connect.");
+  if (hcManual) {
+    /* resumo do que o Health Connect devolveu, para dar para ver onde a corrida parou */
+    const tipos = Object.keys(r.types || {}).map(t => r.types[t] + " " + (HC_TYPES[t] || "tipo " + t)).join(", ");
+    const miss = r.missing || hcMissing || [];
+    const lines = [
+      "Exercícios no Health Connect desde " + fmtDate(new Date(r.since || 0)) + ": " + (r.total || 0) + (tipos ? " (" + tipos + ")" : ""),
+      "Corridas lidas: " + (r.sessions || []).length + ". Novas no app: " + novas + "."
+    ];
+    if (miss.length) lines.push("Permissões que faltam: " + miss.join(", ") + ".");
+    alert(lines.concat(msgs).join("\n"));
+    if (miss.length && window.Health) window.Health.connect();
+  }
 };
 f("hcBtn").addEventListener("click", () => {
   if (hcStatus === "ok") hcSync(true); else if (window.Health) window.Health.connect();
