@@ -32,7 +32,7 @@ object Coach {
         "Seja justo: a bronca ou o elogio tem que bater com os números. " +
         "Use só os dados recebidos, cite os números, compare com os treinos anteriores e diga se ele está evoluindo ou regredindo. Nunca invente dado. " +
         "Os xingamentos são sobre o treino e a preguiça. Não use ofensa racista, homofóbica, nem sobre corpo ou doença. " +
-        "Escreva texto corrido, sem emojis, sem listas, sem asteriscos e sem markdown."
+        "Escreva texto corrido, curto, com os números em algarismos, sem emojis, sem listas, sem asteriscos e sem markdown."
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -43,46 +43,73 @@ object Coach {
     fun saveDaily(ctx: Context, text: String) = prefs(ctx).edit().putString("daily", text).apply()
     fun clear(ctx: Context) = prefs(ctx).edit().remove("key").remove("model").apply()
 
-    /** Guarda a chave e escolhe um modelo disponível para ela. Lança erro se a chave não servir. */
+    /** Guarda a chave e a lista de modelos que ela pode usar. Lança erro se a chave não servir. */
     fun configure(ctx: Context, key: String) {
-        val model = pickModel(key, 15000)
-        prefs(ctx).edit().putString("key", key).putString("model", model).apply()
+        val models = listModels(key, 15000)
+        prefs(ctx).edit().putString("key", key).putString("models", models.joinToString(",")).remove("model").remove("think").apply()
     }
 
-    /** Escolhe o modelo Flash mais novo que a chave pode usar. */
-    private fun pickModel(key: String, timeout: Int): String {
+    /**
+     * Modelos Flash que a chave pode usar, na ordem de preferência.
+     * No plano gratuito os mais novos vivem lotados e não respondem, então a lista inteira
+     * fica guardada e o app desce para o próximo quando um não responde.
+     */
+    private fun listModels(key: String, timeout: Int): List<String> {
         val list = JSONObject(http("GET", BASE + "models?pageSize=200", key, null, timeout)).optJSONArray("models") ?: JSONArray()
         val names = mutableListOf<String>()
         for (i in 0 until list.length()) {
             val m = list.getJSONObject(i)
             val methods = m.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
             val name = m.optString("name").removePrefix("models/")
-            if (!methods.contains("generateContent") || !name.startsWith("gemini")) continue
-            if (Regex("image|tts|audio|live|embedding|vision|learnlm|robotics|computer").containsMatchIn(name)) continue
-            names.add(name)
+            if (methods.contains("generateContent") && name.startsWith("gemini")) names.add(name)
         }
         if (names.isEmpty()) throw IOException("essa chave não tem nenhum modelo liberado")
-        names.firstOrNull { it == "gemini-flash-latest" }?.let { return it }
-        // prefere Flash estável, depois qualquer Flash, depois o que houver. O nome maior é a versão mais nova
-        val stable = names.filter { it.contains("flash") && !Regex("lite|preview|exp").containsMatchIn(it) }
-        val flash = names.filter { it.contains("flash") && !it.contains("lite") }
-        return (stable.ifEmpty { flash }.ifEmpty { names }).maxOrNull()!!
+        // só os de texto com versão no nome: gemini-3.6-flash, gemini-3.5-flash-lite
+        val ver = Regex("^gemini-(\\d+(?:\\.\\d+)?)-flash(-lite)?$")
+        val flash = names.mapNotNull { n -> ver.find(n)?.let { Triple(n, it.groupValues[1].toDouble(), it.groupValues[2].isNotEmpty()) } }
+        val out = flash.filter { !it.third }.sortedByDescending { it.second }.map { it.first }.toMutableList()
+        // os Lite respondem em 2 s e quase nunca estão lotados: ficam de reserva
+        if ("gemini-flash-lite-latest" in names) out.add("gemini-flash-lite-latest")
+        out.addAll(flash.filter { it.third }.sortedByDescending { it.second }.map { it.first })
+        if (out.isEmpty()) out.addAll(names.filter { it.contains("flash") && !Regex("image|tts|audio|live|omni").containsMatchIn(it) }.ifEmpty { names })
+        return out.distinct().take(8)
     }
 
-    /** Pergunta ao treinador. Bloqueia a thread: chame fora da thread principal. */
+    /**
+     * Pergunta ao treinador. Bloqueia a thread: chame fora da thread principal.
+     * Começa pelo modelo que respondeu da última vez. Cada modelo tem 15 s. Se não responder, vai para o próximo.
+     */
     fun ask(ctx: Context, user: String, timeout: Int = 90000): String {
         val key = key(ctx)
         if (key.isEmpty()) throw IOException("falta a chave do treinador")
-        var model = model(ctx)
-        if (model.isEmpty()) { model = pickModel(key, timeout); prefs(ctx).edit().putString("model", model).apply() }
-        return try {
-            generateFast(ctx, key, model, user, timeout)
-        } catch (e: ModelGone) {
-            // o Google aposentou o modelo guardado: escolhe outro e tenta de novo
-            model = pickModel(key, timeout)
-            prefs(ctx).edit().putString("model", model).remove("think").apply()
-            generateFast(ctx, key, model, user, timeout)
+        var models = prefs(ctx).getString("models", "").orEmpty().split(",").filter { it.isNotEmpty() }
+        if (models.isEmpty()) {
+            models = listModels(key, minOf(timeout, 15000))
+            prefs(ctx).edit().putString("models", models.joinToString(",")).apply()
         }
+        val good = model(ctx)
+        val order = if (good in models) listOf(good) + models.filter { it != good } else models
+        val deadline = System.currentTimeMillis() + timeout
+        var last: IOException? = null
+        var gone = false
+        for (m in order) {
+            val left = (deadline - System.currentTimeMillis()).toInt()
+            if (left < 3000) break
+            try {
+                val text = generateFast(ctx, key, m, user, minOf(left, 15000))
+                if (m != good) prefs(ctx).edit().putString("model", m).apply()
+                return text
+            } catch (e: Busy) {
+                last = e
+            } catch (e: ModelGone) {
+                last = e; gone = true
+            } catch (e: BadRequest) {
+                last = e
+            }
+        }
+        // o Google aposentou algum modelo: refaz a lista na próxima vez
+        if (gone) prefs(ctx).edit().remove("models").remove("model").apply()
+        throw last ?: IOException("o treinador não respondeu")
     }
 
     /**
@@ -91,7 +118,7 @@ object Coach {
      * então tenta em ordem e guarda o primeiro que o modelo aceitar.
      */
     private fun generateFast(ctx: Context, key: String, model: String, user: String, timeout: Int): String {
-        val modes = listOf("minimal", "low", "budget0", "none")
+        val modes = listOf("low", "minimal", "budget0", "none")
         val saved = prefs(ctx).getString("think", "").orEmpty()
         val order = if (saved in modes) listOf(saved) + modes.filter { it != saved } else modes
         var last: IOException? = null
@@ -109,6 +136,8 @@ object Coach {
 
     private class ModelGone : IOException("modelo indisponível")
     private class BadRequest(msg: String) : IOException(msg)
+    /** Modelo lotado ou lento: vale tentar o próximo. */
+    private class Busy(msg: String) : IOException(msg)
 
     private fun generate(key: String, model: String, user: String, timeout: Int, think: String): String {
         val safety = JSONArray()
@@ -158,7 +187,7 @@ object Coach {
             code = c.responseCode
             text = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
         } catch (e: java.net.SocketTimeoutException) {
-            throw IOException("o Google demorou demais para responder. Tente de novo")
+            throw Busy("o Google demorou demais para responder. Tente de novo")
         } catch (e: java.net.UnknownHostException) {
             throw IOException("sem internet")
         }
@@ -166,7 +195,8 @@ object Coach {
         if (code == 404) throw ModelGone()
         if (code == 400 && text.contains("API key not valid")) throw IOException("chave inválida. Confira se copiou a chave inteira")
         if (code == 401 || code == 403) throw IOException("o Google recusou a chave")
-        if (code == 429) throw IOException("limite gratuito do Google atingido. Tente mais tarde")
+        if (code == 429) throw Busy("limite gratuito do Google atingido. Tente mais tarde")
+        if (code >= 500) throw Busy("o Google está sobrecarregado agora. Tente mais tarde")
         val msg = try { JSONObject(text).optJSONObject("error")?.optString("message").orEmpty() } catch (e: Exception) { "" }
         if (code == 400) throw BadRequest("o Google recusou o pedido" + if (msg.isNotEmpty()) ": " + msg.take(160) else "")
         throw IOException("o Google respondeu $code" + if (msg.isNotEmpty()) ": " + msg.take(160) else "")
