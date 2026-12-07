@@ -22,6 +22,7 @@ class MainActivity : Activity() {
     private lateinit var health: HealthBridge
     private lateinit var notify: NotifyBridge
     private lateinit var strava: StravaBridge
+    private lateinit var coach: CoachBridge
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
@@ -41,7 +42,8 @@ class MainActivity : Activity() {
         webView.addJavascriptInterface(notify, "Notify")
         strava = StravaBridge(this, webView, scope)
         webView.addJavascriptInterface(strava, "Strava")
-        webView.addJavascriptInterface(CoachBridge(this, webView, scope), "Coach")
+        coach = CoachBridge(this, webView, scope)
+        webView.addJavascriptInterface(coach, "Coach")
         // app aberto pelo retorno da autorização do Strava
         strava.handleRedirect(intent?.data)
         // garante o alarme diário depois de atualizar o app
@@ -126,6 +128,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (::coach.isInitialized) coach.stopVoice()
         scope.cancel()
         super.onDestroy()
     }

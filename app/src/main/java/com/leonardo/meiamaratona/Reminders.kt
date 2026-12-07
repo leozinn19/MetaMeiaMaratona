@@ -111,6 +111,7 @@ object Reminders {
             try {
                 // com o app fechado o Android dá menos tempo para o alarme terminar
                 coachText = Coach.ask(ctx, prompt, if (force) 90000 else 25000)
+                Coach.saveLast(ctx, coachText)
             } catch (e: Exception) { coachError = e.message ?: "erro" }
         }
         if (coachText == null && late.isEmpty()) {

@@ -65,6 +65,8 @@ input[type=date],input[type=text],input[type=password],input[type=number],textar
 .item .result{font-size:14px;color:var(--done);font-weight:600;margin-top:2px}
 .coach{margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--accentSoft);font-size:14px;line-height:1.45;white-space:pre-wrap}
 .coach b{display:block;font-size:12px;margin-bottom:4px}
+.coach .btns{margin-top:10px}
+#coachCal,#coachPrep{margin:0 0 14px}
 .item .note{font-size:13px;color:var(--muted);margin-top:2px;white-space:pre-wrap}
 .item .changed{font-size:12px;color:var(--accent);font-weight:600;margin-left:6px}
 .item .edit{flex:none;font-size:13px;color:var(--accent);font-weight:600;align-self:center}
@@ -195,6 +197,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 
   <section class="panel" id="cal">
     <div id="chartCal"></div>
+    <div class="coach" id="coachCal" hidden></div>
     <p class="intro">Toque no treino para alterar data, distância, tempo ou anotação.</p>
     <div class="tools">
       <label for="race">Data da prova</label>
@@ -210,6 +213,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 
   <section class="panel" id="prep" hidden>
     <div id="chartPrep"></div>
+    <div class="coach" id="coachPrep" hidden></div>
     <p class="intro">Consultas, exames e tarefas para chegar pronto no dia.</p>
     <div class="week" id="prepList"></div>
   </section>
@@ -237,6 +241,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
         <p>1. Entre em aistudio.google.com/apikey com a sua conta Google e toque em Criar chave de API. É de graça e não pede cartão.<br>2. Copie a chave e cole no campo abaixo.<br>Os dados dos seus treinos são enviados ao Google para gerar as respostas.</p>
         <div class="field"><label for="coachKeyIn">Chave de API do Google</label><input type="password" id="coachKeyIn" autocomplete="off"></div>
       </div>
+      <div class="coach" id="coachLast" hidden></div>
       <div class="btns">
         <button class="btn solid" id="coachSaveBtn">Ativar treinador</button>
         <button class="btn" id="coachTest" hidden>Testar recado diário</button>
@@ -710,6 +715,7 @@ function openDetail(it){
   ed.addEventListener("click", () => { closeDetail(); openEditor(it); });
   const cl = htmlEl("button", "btn solid", "Fechar"); cl.type = "button";
   cl.addEventListener("click", closeDetail);
+  if (rv && window.Coach) act.append(voiceBtn(it.key, rv));
   if (coachOn && hasResult(it) && coachBusy !== it.key) {
     const rb = htmlEl("button", "btn", rv ? "Outra review" : "Pedir review"); rb.type = "button";
     rb.addEventListener("click", () => {
@@ -720,6 +726,7 @@ function openDetail(it){
   }
   act.append(ed, cl);
   body.appendChild(act);
+  if (det.open) return; /* já aberto: só atualizou o conteúdo */
   if (typeof det.showModal === "function") det.showModal(); else det.setAttribute("open", "");
 }
 function closeDetail(){ if (typeof det.close === "function") det.close(); else det.removeAttribute("open"); }
@@ -1094,8 +1101,10 @@ function render(){
   renderPrep();
   renderCharts(items);
   pushPending(items);
+  coachItems = items;
   coachDaily(items);
   coachAuto(items);
+  renderGeral(items);
 }
 
 /* ---------- lembretes ---------- */
@@ -1761,14 +1770,12 @@ function coachPrompt(it, items){
   ].join("\n");
 }
 function coachAsk(it, items, manual){
-  if (!window.Coach || !coachOn || coachBusy) return false;
-  coachBusy = it.key; coachManual = !!manual; coachSigs[it.key] = coachSig(it);
-  window.Coach.review(it.key, coachPrompt(it, items));
-  return true;
+  return coachRequest(it.key, coachPrompt(it, items), coachSig(it), manual);
 }
 /* pede sozinho a review dos treinos feitos que ainda não têm, do mais novo para o mais antigo */
 function coachAuto(items){
   if (!window.Coach || !coachOn || coachBusy || coachCount >= COACH_MAX || Date.now() < coachPause) return;
+  if (geralAuto(items)) { coachCount++; return; }
   const next = items.filter(it => hasResult(it) && !coachReview(it)).sort((a, b) => b.date - a.date)[0];
   if (next && coachAsk(next, items, false)) coachCount++;
 }
@@ -1788,6 +1795,99 @@ function coachDaily(items){
   coachDailyLast = text;
   try { window.Coach.setDaily(text); } catch(e){}
 }
+/* ---------- review geral (abaixo dos gráficos) e voz ---------- */
+const GERAL = { cal: "geral-cal", prep: "geral-prep" };
+let voiceId = "", voiceState = "", coachVoiceName = "", coachLastMsg = "", coachItems = [];
+/* a review geral dos treinos vale por um dia ou até mudar algum treino. A da preparação, até mudar a lista ou virar a semana */
+function geralSig(kind, items){
+  if (kind === "prep") return "prep|" + PREP.map((p, i) => state.done["p" + i] ? 1 : 0).join("") + "|" + Math.floor((parseDate(state.race) - today())/(7*86400000));
+  const done = items.filter(x => state.done[x.key]);
+  return "cal|" + toISO(today()) + "|" + done.length + "|" + Math.round(done.reduce((s, x) => s + (x.km || 0), 0)*10);
+}
+function geralPrompt(kind, items){
+  const t = today(), race = parseDate(state.race), w = weekOf(t) || (t < race ? 0 : 20);
+  const head = "Hoje é " + toISO(t) + ". A prova é uma meia maratona em " + toISO(race) + ", faltam " + Math.round((race - t)/86400000) + " dias. O plano tem 20 semanas e a semana atual é a " + w + ".";
+  if (kind === "prep") {
+    return [head, "",
+      "LISTA DE PREPARAÇÃO FORA DOS TREINOS:",
+      PREP_GROUPS.map(g => g.name + ": " + g.idx.map(i => PREP[i][0] + (state.done["p" + i] ? " (feito)" : " (não feito)")).join(", ")).join("\n"),
+      "",
+      "Faça um resumo de como está a preparação fora dos treinos em no máximo 80 palavras: o que já está resolvido, o que está pendente e o que ele tem que resolver primeiro, considerando o tempo que falta para a prova."
+    ].join("\n");
+  }
+  const names = ["Km corridos", "Corridas", "Longões", "Fortalecimento"];
+  const goals = calendarValues(items).map((v, i) => names[i] + ": " + v.value);
+  const weeks = [];
+  for (let n = 1; n <= Math.min(w, 20); n++) {
+    const wk = items.filter(x => x.isPlan && x.w === n && !isOptional(x) && !x.isRace);
+    const runs = items.filter(x => x.w === n && isRunItem(x));
+    weeks.push("semana " + n + ": " + wk.filter(x => state.done[x.key]).length + " de " + wk.length + " treinos do plano, " +
+      fmtKm(runs.filter(x => state.done[x.key]).reduce((s, x) => s + kmOf(x), 0)) + " km feitos de " + fmtKm(wk.filter(isRunItem).reduce((s, x) => s + textKm(x.recText), 0)) + " km planejados");
+  }
+  const done = items.filter(x => hasResult(x) && x.date <= t).sort((a, b) => a.date - b.date).slice(-12);
+  const missed = items.filter(x => x.isPlan && !x.isRace && !isOptional(x) && !state.done[x.key] && x.date < t).slice(-15);
+  return [head, "",
+    "METAS DO PLANO INTEIRO (feito de planejado):", goals.join("\n"), "",
+    "SEMANA A SEMANA ATÉ AGORA:", weeks.length ? weeks.join("\n") : "o plano ainda não começou", "",
+    "ÚLTIMOS TREINOS FEITOS, do mais antigo ao mais novo:", done.length ? done.map(x => coachLine(x, false)).join("\n") : "nenhum", "",
+    "TREINOS DO PLANO QUE ELE NÃO FEZ ATÉ HOJE:", missed.length ? missed.map(x => toISO(x.date) + ", " + x.recText).join("\n") : "nenhum", "",
+    "Faça um resumo geral de como está o andamento dos treinos em no máximo 110 palavras: se ele está evoluindo, onde está falhando e o que tem que fazer nesta semana."
+  ].join("\n");
+}
+function coachRequest(id, prompt, sig, manual){
+  if (!window.Coach || !coachOn || coachBusy) return false;
+  coachBusy = id; coachManual = !!manual; coachSigs[id] = sig;
+  window.Coach.review(id, prompt);
+  return true;
+}
+/* pede a review geral que estiver vencida. Devolve true se pediu */
+function geralAuto(items){
+  for (const kind of ["cal", "prep"]) {
+    const r = coachData().r[GERAL[kind]], sig = geralSig(kind, items);
+    if ((!r || r.s !== sig) && coachRequest(GERAL[kind], geralPrompt(kind, items), sig, false)) return true;
+  }
+  return false;
+}
+/* botão que lê um texto do treinador em voz alta */
+function voiceBtn(id, text){
+  const mine = voiceId === id;
+  const b = htmlEl("button", "btn", mine && voiceState === "loading" ? "Carregando a voz" : mine && voiceState === "playing" ? "Parar" : "Ouvir");
+  b.type = "button";
+  b.disabled = mine && voiceState === "loading";
+  b.addEventListener("click", () => {
+    if (voiceId === id && voiceState === "playing") window.Coach.stopVoice();
+    else window.Coach.speak(id, text);
+  });
+  return b;
+}
+function renderGeral(items){
+  [["cal", "coachCal"], ["prep", "coachPrep"]].forEach(([kind, elId]) => {
+    const el = f(elId), id = GERAL[kind];
+    el.hidden = !window.Coach || !coachOn;
+    if (el.hidden) return;
+    const r = coachData().r[id], busy = coachBusy === id;
+    el.replaceChildren();
+    el.appendChild(htmlEl("b", "", kind === "cal" ? "Treinador: como estão os treinos" : "Treinador: como está a preparação"));
+    el.appendChild(document.createTextNode(r ? r.t : busy ? "Analisando" : "Ainda sem review"));
+    const row = htmlEl("div", "btns");
+    if (r) row.appendChild(voiceBtn(id, r.t));
+    const up = htmlEl("button", "btn", busy ? "Analisando" : "Atualizar"); up.type = "button"; up.disabled = busy;
+    up.addEventListener("click", () => {
+      if (coachBusy) { alert("O treinador está analisando outra coisa. Tente de novo em instantes."); return; }
+      const all = allItems();
+      if (coachRequest(id, geralPrompt(kind, all), geralSig(kind, all), true)) renderGeral(all);
+    });
+    row.appendChild(up);
+    el.appendChild(row);
+  });
+}
+/* atualiza os botões Ouvir de todos os lugares */
+function voiceRefresh(){
+  renderGeral(coachItems);
+  coachRender();
+  if (detKey && det.open) { const it = allItems().find(x => x.key === detKey); if (it) openDetail(it); }
+}
+
 function coachRender(){
   const on = !!window.Coach;
   f("coachBox").hidden = !on;
@@ -1796,23 +1896,39 @@ function coachRender(){
   f("coachSaveBtn").hidden = coachOn;
   f("coachTest").hidden = !coachOn;
   f("coachOff").hidden = !coachOn;
+  const last = f("coachLast");
+  last.hidden = !coachOn || !coachLastMsg;
+  if (!last.hidden) {
+    last.replaceChildren();
+    last.appendChild(htmlEl("b", "", "Último recado do dia"));
+    last.appendChild(document.createTextNode(coachLastMsg));
+    const row = htmlEl("div", "btns"); row.appendChild(voiceBtn("recado", coachLastMsg)); last.appendChild(row);
+  }
   f("coachStatus").textContent = coachOn
-    ? "Treinador ativo. Cada treino feito ganha uma review e o recado das 8h é escrito por ele."
+    ? "Treinador ativo. Cada treino feito ganha uma review, o recado das 8h é escrito por ele e dá para ouvir tudo na voz dele."
     : "Um treinador arrogante e boca suja avalia cada treino olhando o seu histórico e manda o recado do dia.";
 }
 window.coachResult = json => {
   let r;
   try { r = JSON.parse(json); } catch(e){ return; }
   if (r.kind === "status") {
-    coachOn = !!r.configured; coachRender();
+    coachOn = !!r.configured; coachVoiceName = r.voice || ""; coachLastMsg = r.last || ""; coachRender();
     f("coachSaveBtn").disabled = false;
     if (r.error) alert("Não consegui ativar o treinador: " + r.error + ".");
     if (r.justSet) alert("Treinador ativo. Ele vai avaliar seus treinos agora.");
     if (coachOn) render();
     return;
   }
+  if (r.kind === "voice") {
+    if (r.state === "loading" || r.state === "playing") { voiceId = r.id; voiceState = r.state; }
+    else if (voiceId === r.id) { voiceId = ""; voiceState = ""; }
+    if (r.state === "error") alert("Não consegui gerar a voz: " + r.error + ".");
+    voiceRefresh();
+    return;
+  }
   if (r.kind === "daily") {
     f("coachTest").disabled = false;
+    window.Coach.status(); /* traz o recado novo para o card */
     if (r.msg && r.msg !== "ok") alert(r.msg + ".");
     return;
   }
