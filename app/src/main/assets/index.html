@@ -65,7 +65,11 @@ input[type=date],input[type=text],input[type=password],input[type=number],textar
 .item .result{font-size:14px;color:var(--done);font-weight:600;margin-top:2px}
 .coach{margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--accentSoft);font-size:14px;line-height:1.45;white-space:pre-wrap}
 .coach b{display:block;font-size:12px;margin-bottom:4px}
+.dnote{font-size:13px;color:var(--muted);margin:4px 0}
 .coach .btns{margin-top:10px}
+.vp{display:flex;flex-wrap:wrap;align-items:center;gap:8px;width:100%}
+.vp .vSeek{flex:1 1 140px;min-width:120px;margin:0;padding:0;accent-color:var(--accent)}
+.vp .vTime{font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
 #coachCal,#coachPrep{margin:0 0 14px}
 .item .note{font-size:13px;color:var(--muted);margin-top:2px;white-space:pre-wrap}
 .item .changed{font-size:12px;color:var(--accent);font-weight:600;margin-left:6px}
@@ -670,7 +674,7 @@ function openDetail(it){
   body.appendChild(htmlEl("div", "date", fmtDate(it.date)));
   body.appendChild(htmlEl("h3", "", it.text.replace(" (semana leve)", "")));
   if (imp.treadmill) body.appendChild(htmlEl("span", "tag detTag", "Esteira"));
-  if (it.isPlan && it.text !== it.recText) body.appendChild(htmlEl("div", "date", "No plano: " + it.recText.replace(" (semana leve)", "")));
+  if (it.isPlan && it.text !== it.recText) body.appendChild(htmlEl("div", "dnote", "No plano: " + it.recText.replace(" (semana leve)", "")));
 
   const km = kmOf(it), sec = parseTime(it.time) || imp.moving;
   const tiles = htmlEl("div", "tiles");
@@ -708,7 +712,7 @@ function openDetail(it){
     c.appendChild(document.createTextNode(rv || "Analisando o treino"));
     body.appendChild(c);
   }
-  if (imp.dbg) body.appendChild(htmlEl("div", "date", "Tempo em movimento pelo Health Connect: " + imp.dbg));
+  if (imp.dbg) body.appendChild(htmlEl("div", "dnote", "Tempo em movimento pelo Health Connect: " + imp.dbg));
 
   const act = htmlEl("div", "actions");
   const ed = htmlEl("button", "btn", "Editar"); ed.type = "button";
@@ -1849,16 +1853,73 @@ function geralAuto(items){
   return false;
 }
 /* botão que lê um texto do treinador em voz alta */
+/* player da voz: um só para o app inteiro, fora da página, para não parar quando a tela redesenha */
+const voiceAudio = new Audio();
+const SPEEDS = [1, 1.5, 2];
+let voiceUrl = "", voiceSpeed = SPEEDS.indexOf(coachData().speed) >= 0 ? coachData().speed : 1, voiceDrag = false;
+function fmtClock(s){ s = Math.max(0, Math.floor(s || 0)); return Math.floor(s/60) + ":" + String(s % 60).padStart(2, "0"); }
+function speedLabel(){ return String(voiceSpeed).replace(".", ",") + "x"; }
+function voiceDur(){ return isFinite(voiceAudio.duration) ? voiceAudio.duration : 0; }
+/* atualiza os controles que estão na tela sem redesenhar nada */
+function voiceUi(){
+  document.querySelectorAll(".vp").forEach(p => {
+    const dur = voiceDur(), seek = p.querySelector(".vSeek");
+    if (!voiceDrag) { seek.max = dur || 1; seek.value = voiceAudio.currentTime; }
+    p.querySelector(".vTime").textContent = fmtClock(voiceAudio.currentTime) + " / " + fmtClock(dur);
+    p.querySelector(".vPlay").textContent = voiceAudio.paused ? "Tocar" : "Pausar";
+  });
+}
+["timeupdate", "play", "pause", "ended", "loadedmetadata", "durationchange"].forEach(ev => voiceAudio.addEventListener(ev, voiceUi));
+/* botão Ouvir. Com o som pronto vira o player: tocar e pausar, linha do tempo, velocidade e fechar */
 function voiceBtn(id, text){
   const mine = voiceId === id;
-  const b = htmlEl("button", "btn", mine && voiceState === "loading" ? "Carregando a voz" : mine && voiceState === "playing" ? "Parar" : "Ouvir");
+  if (mine && voiceState === "ready") {
+    const p = htmlEl("div", "vp");
+    const play = htmlEl("button", "btn vPlay", voiceAudio.paused ? "Tocar" : "Pausar"); play.type = "button";
+    play.addEventListener("click", () => {
+      if (!voiceAudio.paused) { voiceAudio.pause(); return; }
+      if (voiceAudio.ended) voiceAudio.currentTime = 0;
+      voiceAudio.play().catch(() => {});
+    });
+    const seek = document.createElement("input");
+    seek.type = "range"; seek.className = "vSeek"; seek.min = 0; seek.step = 0.1; seek.max = voiceDur() || 1; seek.value = voiceAudio.currentTime;
+    seek.setAttribute("aria-label", "Posição do áudio");
+    seek.addEventListener("pointerdown", () => { voiceDrag = true; });
+    seek.addEventListener("input", () => { voiceAudio.currentTime = parseFloat(seek.value); });
+    seek.addEventListener("change", () => { voiceDrag = false; });
+    seek.addEventListener("pointerup", () => { voiceDrag = false; });
+    seek.addEventListener("pointercancel", () => { voiceDrag = false; });
+    const time = htmlEl("span", "vTime", fmtClock(voiceAudio.currentTime) + " / " + fmtClock(voiceDur()));
+    const sp = htmlEl("button", "btn vSpeed", speedLabel()); sp.type = "button"; sp.setAttribute("aria-label", "Velocidade da voz");
+    sp.addEventListener("click", () => {
+      voiceSpeed = SPEEDS[(SPEEDS.indexOf(voiceSpeed) + 1) % SPEEDS.length];
+      voiceAudio.defaultPlaybackRate = voiceSpeed; voiceAudio.playbackRate = voiceSpeed;
+      const c = coachData(); c.speed = voiceSpeed; coachStore(c);
+      document.querySelectorAll(".vSpeed").forEach(b => { b.textContent = speedLabel(); });
+    });
+    const close = htmlEl("button", "btn", "Fechar"); close.type = "button";
+    close.addEventListener("click", () => { voiceAudio.pause(); voiceId = ""; voiceState = ""; voiceRefresh(); });
+    p.append(play, seek, time, sp, close);
+    return p;
+  }
+  const b = htmlEl("button", "btn", mine && voiceState === "loading" ? "Carregando a voz" : "Ouvir");
   b.type = "button";
   b.disabled = mine && voiceState === "loading";
-  b.addEventListener("click", () => {
-    if (voiceId === id && voiceState === "playing") window.Coach.stopVoice();
-    else window.Coach.speak(id, text);
-  });
+  b.addEventListener("click", () => window.Coach.speak(id, text));
   return b;
+}
+/* o som chegou do Android: monta o arquivo e começa a tocar */
+function voiceLoad(id){
+  const b64 = window.Coach.voiceData(id);
+  if (!b64) return false;
+  const bin = atob(b64), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  if (voiceUrl) URL.revokeObjectURL(voiceUrl);
+  voiceUrl = URL.createObjectURL(new Blob([u], { type: "audio/wav" }));
+  voiceAudio.src = voiceUrl;
+  voiceAudio.defaultPlaybackRate = voiceSpeed; voiceAudio.playbackRate = voiceSpeed;
+  voiceAudio.play().catch(() => {});
+  return true;
 }
 function renderGeral(items){
   [["cal", "coachCal"], ["prep", "coachPrep"]].forEach(([kind, elId]) => {
@@ -1920,9 +1981,12 @@ window.coachResult = json => {
     return;
   }
   if (r.kind === "voice") {
-    if (r.state === "loading" || r.state === "playing") { voiceId = r.id; voiceState = r.state; }
-    else if (voiceId === r.id) { voiceId = ""; voiceState = ""; }
-    if (r.state === "error") alert("Não consegui gerar a voz: " + r.error + ".");
+    if (r.state === "loading") { voiceAudio.pause(); voiceId = r.id; voiceState = "loading"; }
+    else if (r.state === "ready" && voiceLoad(r.id)) { voiceId = r.id; voiceState = "ready"; }
+    else {
+      if (voiceId === r.id) { voiceId = ""; voiceState = ""; }
+      alert("Não consegui gerar a voz" + (r.error ? ": " + r.error : "") + ".");
+    }
     voiceRefresh();
     return;
   }

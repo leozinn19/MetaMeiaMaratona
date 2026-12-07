@@ -33,6 +33,8 @@ class MainActivity : Activity() {
         webView = WebView(this)
         webView.settings.javaScriptEnabled = true
         webView.settings.domStorageEnabled = true
+        // a voz do treinador começa a tocar quando o som chega, sem precisar de outro toque
+        webView.settings.mediaPlaybackRequiresUserGesture = false
         webView.webViewClient = WebViewClient()
         // A página só carrega o index.html local, então a ponte não fica exposta a sites externos.
         health = HealthBridge(this, webView, scope)
@@ -128,7 +130,6 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (::coach.isInitialized) coach.stopVoice()
         scope.cancel()
         super.onDestroy()
     }

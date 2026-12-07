@@ -2,9 +2,6 @@ package com.leonardo.meiamaratona
 
 import android.app.Activity
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioTrack
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -40,10 +37,14 @@ object Coach {
         "Fale como brasileiro fala na rua: palavras simples do dia a dia, frases curtas, gíria do Brasil. Nada de palavra difícil, rebuscada, antiga ou de Portugal. " +
         "Escreva texto corrido, curto, com os números em algarismos, sem emojis, sem listas, sem asteriscos e sem markdown."
 
-    /** Jeito de falar pedido ao modelo de voz. */
+    /**
+     * Direção de voz. Vai separada do texto por marcações: se for na mesma frase, o modelo lê a direção em voz alta.
+     * Conferido transcrevendo o áudio de volta em 3 modelos de voz.
+     */
     private const val VOICE_STYLE =
-        "Leia com sotaque brasileiro de São Paulo, nunca com sotaque de Portugal. Fale como um técnico de futebol brasileiro durão e arrogante " +
-        "dando bronca no vestiário, em tom de conversa, firme e debochado, sem soar formal: "
+        "Sotaque brasileiro de São Paulo. Tom de técnico de futebol brasileiro durão e debochado dando bronca no vestiário, em ritmo de conversa."
+    private fun voicePrompt(text: String) =
+        "### INSTRUÇÕES DE DIREÇÃO (não leia em voz alta)\n" + VOICE_STYLE + "\n\n### TEXTO PARA LER\n" + text
     val VOICES = listOf("Orus", "Algenib", "Fenrir")
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -107,7 +108,7 @@ object Coach {
         if (key.isEmpty()) throw IOException("falta a chave do treinador")
         val voice = voice(ctx)
         val dir = File(ctx.cacheDir, "voz").apply { mkdirs() }
-        val name = "v" + Integer.toHexString((voice + "|" + text).hashCode()) + "-" + text.length
+        val name = "v" + Integer.toHexString((voice + "|" + VOICE_STYLE + "|" + text).hashCode()) + "-" + text.length
         dir.listFiles { f -> f.name.startsWith("$name-") }?.firstOrNull()?.let { f ->
             val rate = f.name.substringAfterLast("-").removeSuffix(".pcm").toIntOrNull() ?: 24000
             return Audio(f.readBytes(), rate)
@@ -139,7 +140,7 @@ object Coach {
 
     private fun synth(key: String, model: String, voice: String, text: String, timeout: Int): Audio {
         val body = JSONObject()
-            .put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", VOICE_STYLE + text)))))
+            .put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", voicePrompt(text))))))
             .put("generationConfig", JSONObject()
                 .put("responseModalities", JSONArray().put("AUDIO"))
                 .put("speechConfig", JSONObject().put("languageCode", "pt-BR").put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voice)))))
@@ -328,63 +329,43 @@ class CoachBridge(
     private fun statusJson() = JSONObject().put("kind", "status").put("configured", Coach.hasKey(activity)).put("model", Coach.model(activity))
         .put("voice", Coach.voice(activity)).put("last", Coach.last(activity))
 
-    private var track: AudioTrack? = null
-    private var speaking = ""
-
-    private fun stopTrack() {
-        val t = track
-        track = null
-        speaking = ""
-        try { t?.pause(); t?.flush() } catch (e: Exception) { }
-        try { t?.release() } catch (e: Exception) { }
-    }
+    /** Último som gerado, esperando a página buscar. */
+    @Volatile private var ready: Pair<String, Coach.Audio>? = null
 
     @JavascriptInterface
     fun setVoice(v: String) { Coach.saveVoice(activity, v); send(statusJson()) }
 
-    /** Para a fala que estiver tocando. */
-    @JavascriptInterface
-    fun stopVoice() {
-        activity.runOnUiThread {
-            val id = speaking
-            stopTrack()
-            if (id.isNotEmpty()) send(JSONObject().put("kind", "voice").put("id", id).put("state", "done"))
-        }
-    }
-
-    /** Lê o texto em voz alta. Respostas em coachResult({kind:"voice", id, state}). */
+    /**
+     * Gera a fala do texto. Quando fica pronta avisa coachResult({kind:"voice", id, state:"ready"})
+     * e a página busca o som com voiceData. Quem toca é a página, que tem linha do tempo e velocidade.
+     */
     @JavascriptInterface
     fun speak(id: String, text: String) {
         scope.launch {
-            stopTrack()
-            speaking = id
             send(JSONObject().put("kind", "voice").put("id", id).put("state", "loading"))
             try {
                 val audio = withContext(Dispatchers.IO) { Coach.speak(activity, text) }
-                if (speaking != id) return@launch // o usuário parou ou pediu outro enquanto carregava
-                val frames = audio.pcm.size / 2
-                val t = AudioTrack.Builder()
-                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                    .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(audio.rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setBufferSizeInBytes(frames * 2)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
-                t.write(audio.pcm, 0, frames * 2)
-                t.setNotificationMarkerPosition(maxOf(1, frames - 240))
-                t.setPlaybackPositionUpdateListener(object : AudioTrack.OnPlaybackPositionUpdateListener {
-                    override fun onMarkerReached(tr: AudioTrack) {
-                        if (track === tr) { stopTrack(); send(JSONObject().put("kind", "voice").put("id", id).put("state", "done")) }
-                    }
-                    override fun onPeriodicNotification(tr: AudioTrack) { }
-                })
-                track = t
-                t.play()
-                send(JSONObject().put("kind", "voice").put("id", id).put("state", "playing"))
+                ready = id to audio
+                send(JSONObject().put("kind", "voice").put("id", id).put("state", "ready"))
             } catch (e: Exception) {
-                if (speaking == id) speaking = ""
                 send(JSONObject().put("kind", "voice").put("id", id).put("state", "error").put("error", e.message ?: e.javaClass.simpleName))
             }
         }
+    }
+
+    /** O som pronto, como arquivo WAV em base64. Vazio se não for o último pedido. */
+    @JavascriptInterface
+    fun voiceData(id: String): String {
+        val r = ready ?: return ""
+        if (r.first != id) return ""
+        val pcm = r.second.pcm
+        val rate = r.second.rate
+        val h = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        h.put("RIFF".toByteArray(Charsets.ISO_8859_1)).putInt(36 + pcm.size)
+        h.put("WAVEfmt ".toByteArray(Charsets.ISO_8859_1)).putInt(16).putShort(1).putShort(1)
+        h.putInt(rate).putInt(rate * 2).putShort(2).putShort(16)
+        h.put("data".toByteArray(Charsets.ISO_8859_1)).putInt(pcm.size)
+        return Base64.encodeToString(h.array() + pcm, Base64.NO_WRAP)
     }
 
     @JavascriptInterface
