@@ -109,8 +109,8 @@ object Reminders {
                 "Escreva o recado de hoje para o atleta em no máximo 45 palavras. Se tem treino atrasado, dê a bronca. " +
                 "Se está em dia, reconheça. Diga o que ele tem que fazer hoje."
             try {
-                // o alarme com o app fechado tem poucos segundos para responder
-                coachText = Coach.ask(ctx, prompt, if (force) 30000 else 8000)
+                // com o app fechado o Android dá menos tempo para o alarme terminar
+                coachText = Coach.ask(ctx, prompt, if (force) 90000 else 25000)
             } catch (e: Exception) { coachError = e.message ?: "erro" }
         }
         if (coachText == null && late.isEmpty()) {

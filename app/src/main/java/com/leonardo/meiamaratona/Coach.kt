@@ -70,24 +70,47 @@ object Coach {
     }
 
     /** Pergunta ao treinador. Bloqueia a thread: chame fora da thread principal. */
-    fun ask(ctx: Context, user: String, timeout: Int = 30000): String {
+    fun ask(ctx: Context, user: String, timeout: Int = 90000): String {
         val key = key(ctx)
         if (key.isEmpty()) throw IOException("falta a chave do treinador")
         var model = model(ctx)
         if (model.isEmpty()) { model = pickModel(key, timeout); prefs(ctx).edit().putString("model", model).apply() }
         return try {
-            generate(key, model, user, timeout)
+            generateFast(ctx, key, model, user, timeout)
         } catch (e: ModelGone) {
             // o Google aposentou o modelo guardado: escolhe outro e tenta de novo
             model = pickModel(key, timeout)
-            prefs(ctx).edit().putString("model", model).apply()
-            generate(key, model, user, timeout)
+            prefs(ctx).edit().putString("model", model).remove("think").apply()
+            generateFast(ctx, key, model, user, timeout)
         }
     }
 
-    private class ModelGone : IOException("modelo indisponível")
+    /**
+     * Os modelos novos "pensam" antes de responder e podem levar mais de 30 s.
+     * Pede o mínimo de raciocínio. Cada modelo aceita um jeito diferente de pedir isso,
+     * então tenta em ordem e guarda o primeiro que o modelo aceitar.
+     */
+    private fun generateFast(ctx: Context, key: String, model: String, user: String, timeout: Int): String {
+        val modes = listOf("minimal", "low", "budget0", "none")
+        val saved = prefs(ctx).getString("think", "").orEmpty()
+        val order = if (saved in modes) listOf(saved) + modes.filter { it != saved } else modes
+        var last: IOException? = null
+        for (mode in order) {
+            try {
+                val text = generate(key, model, user, timeout, mode)
+                if (mode != saved) prefs(ctx).edit().putString("think", mode).apply()
+                return text
+            } catch (e: BadRequest) {
+                last = e // o modelo não aceita esse jeito: tenta o próximo
+            }
+        }
+        throw last ?: IOException("o treinador não respondeu")
+    }
 
-    private fun generate(key: String, model: String, user: String, timeout: Int): String {
+    private class ModelGone : IOException("modelo indisponível")
+    private class BadRequest(msg: String) : IOException(msg)
+
+    private fun generate(key: String, model: String, user: String, timeout: Int, think: String): String {
         val safety = JSONArray()
         // o treinador xinga o próprio usuário de propósito: libera só a categoria de assédio
         safety.put(JSONObject().put("category", "HARM_CATEGORY_HARASSMENT").put("threshold", "BLOCK_NONE"))
@@ -96,7 +119,12 @@ object Coach {
         val body = JSONObject()
             .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", PERSONA))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", user)))))
-            .put("generationConfig", JSONObject().put("temperature", 1.0).put("maxOutputTokens", 4096))
+            .put("generationConfig", JSONObject().put("temperature", 1.0).put("maxOutputTokens", 4096).also {
+                when (think) {
+                    "minimal", "low" -> it.put("thinkingConfig", JSONObject().put("thinkingLevel", think))
+                    "budget0" -> it.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                }
+            })
             .put("safetySettings", safety)
         val resp = JSONObject(http("POST", BASE + "models/" + model + ":generateContent", key, body.toString(), timeout))
         val cand = resp.optJSONArray("candidates")?.optJSONObject(0)
@@ -124,14 +152,23 @@ object Coach {
             c.setRequestProperty("Content-Type", "application/json")
             c.outputStream.use { it.write(body.toByteArray()) }
         }
-        val code = c.responseCode
-        val text = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+        val code: Int
+        val text: String
+        try {
+            code = c.responseCode
+            text = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+        } catch (e: java.net.SocketTimeoutException) {
+            throw IOException("o Google demorou demais para responder. Tente de novo")
+        } catch (e: java.net.UnknownHostException) {
+            throw IOException("sem internet")
+        }
         if (code in 200..299) return text
         if (code == 404) throw ModelGone()
         if (code == 400 && text.contains("API key not valid")) throw IOException("chave inválida. Confira se copiou a chave inteira")
         if (code == 401 || code == 403) throw IOException("o Google recusou a chave")
         if (code == 429) throw IOException("limite gratuito do Google atingido. Tente mais tarde")
         val msg = try { JSONObject(text).optJSONObject("error")?.optString("message").orEmpty() } catch (e: Exception) { "" }
+        if (code == 400) throw BadRequest("o Google recusou o pedido" + if (msg.isNotEmpty()) ": " + msg.take(160) else "")
         throw IOException("o Google respondeu $code" + if (msg.isNotEmpty()) ": " + msg.take(160) else "")
     }
 }
