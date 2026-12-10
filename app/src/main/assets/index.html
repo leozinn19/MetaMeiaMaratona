@@ -1463,6 +1463,25 @@ f("impManyFile").addEventListener("change", async () => {
   alert(msgs.join("\n"));
 });
 
+/* arquivo de treino mandado por outro app (Compartilhar ou Abrir com): importa direto */
+window.sharedFiles = () => {
+  if (!window.Share) return;
+  let list;
+  try { list = JSON.parse(window.Share.take() || "[]"); } catch(e){ return; }
+  if (!list.length) return;
+  const msgs = [];
+  let changed = false;
+  list.forEach(fl => {
+    if (fl.error) { msgs.push(fl.name + ": não consegui abrir (" + fl.error + ")"); return; }
+    try {
+      const r = applyImport(parseActivity(fl.text, fl.name), fl.name);
+      msgs.push(r.msg); if (r.ok) changed = true;
+    } catch(e){ msgs.push(fl.name + ": " + e.message); }
+  });
+  if (changed) save();
+  alert(msgs.join("\n"));
+};
+
 f("dSave").addEventListener("click", () => {
   if (!editing) return;
   const text = f("fText").value.trim();
@@ -2185,6 +2204,7 @@ loadLocal();
 buildGuide();
 render();
 window.hcAuto();
+window.sharedFiles();
 if (window.Notify) {
   remButton(window.Notify.isEnabled());
   f("remBtn").addEventListener("click", () => window.Notify.isEnabled() ? window.Notify.disable() : window.Notify.enable());

@@ -49,6 +49,26 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="meiamaratona" android:host="localhost" />
             </intent-filter>
+            <!-- arquivo de treino (GPX ou TCX) mandado por outro app com Compartilhar -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="text/xml" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- arquivo de treino aberto com Abrir com -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="application/gpx+xml" />
+                <data android:mimeType="application/vnd.garmin.tcx+xml" />
+                <data android:mimeType="application/xml" />
+                <data android:mimeType="text/xml" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
         </activity>
 
         <!-- O mesmo para Android 14 ou mais novo -->
